@@ -1,7 +1,7 @@
 name: Native Windows launcher
 on:
   pull_request:
-    branches: [master]
+    branches: [main]
     paths:
       - tools/opendream-client/native/**
       - tools/server-management/Core/**
