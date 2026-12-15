@@ -38,7 +38,8 @@ skipped, so neither home can stop updates on its own. The switch is automatic:
 1. **Bridge release 1.5.67, published from Civ13/Civ13 as today** (Civ13 PR with the
    same `Updater.cs` change). Every installed launcher picks it up through the existing
    Civ13 channel, with no action on the host.
-2. **Later releases are published from this repository.** Its release workflow and
+2. **Later releases are published from this repository, starting at 2.0.0**
+   (`launcher-v2.0.0`). Its release workflow and
    `release.py` now publish here (`launcher-v<version>` tags, channel on this
    repository's `native-launcher-updates` branch).
 3. For launchers that missed the bridge, also point Civ13's channel at the newest
