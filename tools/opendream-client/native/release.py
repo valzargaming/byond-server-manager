@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 from urllib.parse import quote, unquote, urlparse
 
-REPO = 'Civ13/Civ13'
+REPO = 'valzargaming/byond-server-manager'
 FEED = 'native-launcher-updates'
 VERSION = re.compile(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z')
 SHA = re.compile(r'[a-f0-9]{40}\Z')
@@ -161,7 +161,7 @@ def asset_map(api, plan):
 def asset_url(asset, plan):
     url = asset.get('browser_download_url', '')
     parsed = urlparse(url)
-    prefix = '/Civ13/Civ13/releases/download/'
+    prefix = '/' + REPO + '/releases/download/'
     suffix = '/' + asset['name']
     if (parsed.scheme != 'https' or parsed.netloc != 'github.com' or parsed.query or parsed.fragment
             or not parsed.path.startswith(prefix) or not parsed.path.endswith(suffix)

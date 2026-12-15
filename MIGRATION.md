@@ -27,20 +27,24 @@ automatic migration and a test for it:
 
 ## Updates for installed launchers
 
-Installed launchers (1.5.x) only take updates from the channel file on
-Civ13/Civ13's `native-launcher-updates` branch and only download from
-`https://github.com/Civ13/Civ13/releases/download/` (`native/Updater.cs`). The
-release workflows here still check for `Civ13/Civ13`, so nothing is published
-from this repository by accident. The switch is automatic for every host:
+Launchers up to 1.5.65 only take updates from the channel file on Civ13/Civ13's
+`native-launcher-updates` branch and only download from
+`https://github.com/Civ13/Civ13/releases/download/`. From 1.5.66 the launcher
+(`native/Updater.cs`) reads the channel on both repositories' `native-launcher-updates`
+branches, trusts release URLs under either repository's `/releases/download/`, and
+installs the newer valid release of the two. A channel that is missing or broken is
+skipped, so neither home can stop updates on its own. The switch is automatic:
 
-1. **Bridge release, published from Civ13/Civ13 as today.** Built from this
-   repository's code, it trusts both release locations and reads the channel
-   file from both, preferring this repository's.
-2. Every installed launcher picks up the bridge release through the existing
+1. **Bridge release 1.5.66, published from Civ13/Civ13 as today** (Civ13 PR with the
+   same `Updater.cs` change). Every installed launcher picks it up through the existing
    Civ13 channel, with no action on the host.
-3. **Later releases** are published from this repository only. Civ13's channel
-   file keeps pointing at the newest release for launchers that skipped the
-   bridge.
+2. **Later releases are published from this repository.** Its release workflow and
+   `release.py` now publish here (`launcher-v<version>` tags, channel on this
+   repository's `native-launcher-updates` branch).
+3. For launchers that missed the bridge, also point Civ13's channel at the newest
+   release until every host is on 1.5.66 or later. Civ13's channel only trusts Civ13
+   release URLs on old launchers, so that means publishing the same EXE as a Civ13
+   release too. After the last host updates, Civ13's channel can stay where it is.
 
 No step touches `%LOCALAPPDATA%\Civ13`, `host.json` or the Civ13 checkout.
 
