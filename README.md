@@ -21,3 +21,6 @@ still live in Civ13/Civ13; the launcher calls them from a Civ13 checkout.
 Installed launchers still update from Civ13/Civ13 releases. Until a release that
 trusts this repository is out and this repository is public, releases keep being
 published from Civ13/Civ13.
+
+Existing hosts keep working unchanged; see [MIGRATION.md](MIGRATION.md) for what
+stays the same and how installed launchers move over to updates from here.

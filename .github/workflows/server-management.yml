@@ -1,7 +1,7 @@
 name: Offline server management contracts
 on:
   pull_request:
-    branches: [master]
+    branches: [main]
     paths:
       - tools/server-management/**
       - tools/manager-log-tests/**
