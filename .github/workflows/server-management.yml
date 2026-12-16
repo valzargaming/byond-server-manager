@@ -1,6 +1,6 @@
 name: Offline server management contracts
 on:
-  pull_request:
+  push:
     branches: [main]
     paths:
       - tools/server-management/**
@@ -8,15 +8,26 @@ on:
       - tools/opendream-client/native/Management/**
       - tools/opendream-client/native/tests/ManagementPresentation/**
       - .github/workflows/server-management.yml
+  pull_request:
+    paths:
+      - tools/server-management/**
+      - tools/manager-log-tests/**
+      - tools/opendream-client/native/Management/**
+      - tools/opendream-client/native/tests/ManagementPresentation/**
+      - .github/workflows/server-management.yml
+  workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('{0}-run-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   contracts:
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 5
+    timeout-minutes: 8
     env:
       DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
@@ -25,7 +36,7 @@ jobs:
       DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
       DOTNET_NOLOGO: '1'
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
@@ -33,15 +44,19 @@ jobs:
         shell: pwsh
         run: |
           "DOTNET_CLI_HOME=$env:RUNNER_TEMP/civ13-management-cli" >> $env:GITHUB_ENV
-      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '8.0.x'
-      - name: Restore without package sources and run synthetic contracts
+      - name: Restore without package sources and run synthetic contracts and manager playbook tests
         shell: pwsh
         run: |
           dotnet restore tools/server-management/tests/Contracts.csproj --configfile tools/server-management/NuGet.Config -p:NuGetAudit=false --disable-parallel
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet run --project tools/server-management/tests/Contracts.csproj --no-restore --configuration Release --disable-build-servers -p:UseSharedCompilation=false
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet restore tools/server-management/Manager.Tests/Manager.Tests.csproj --configfile tools/server-management/NuGet.Config -p:NuGetAudit=false --disable-parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet run --project tools/server-management/Manager.Tests/Manager.Tests.csproj --no-restore --configuration Release --disable-build-servers -p:UseSharedCompilation=false
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet restore tools/manager-log-tests/ManagerLogTests.csproj --configfile tools/manager-log-tests/NuGet.Config -p:NuGetAudit=false --disable-parallel
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
