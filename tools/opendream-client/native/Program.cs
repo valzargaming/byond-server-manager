@@ -170,6 +170,8 @@ public static class Program {
             HostProfile? host = null;
             try { host = LocalHosting.Load(root); }
             catch (Exception e) when (e is InvalidDataException or JsonException or IOException) { Console.WriteLine("Local hosting disabled: " + e.Message); }
+            if (host != null && (host.OtherGames.Count > 0 || host.GamesProblem != null))
+                foreach (var line in LocalHosting.GameLines(host)) Console.WriteLine(line);
             var discovery = new ServerDiscovery();
             while (true) {
                 WriteMainMenu(Console.Out, host != null);

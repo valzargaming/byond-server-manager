@@ -20,13 +20,21 @@ public sealed record HostControl(string Python, string Script, string Config, Ho
 // whole save, pull, compile and start sequence and restart the host service. All three come from the
 // same checkout as control.script, so host.json names only the group config.
 public sealed record HostGroup(string Config, string ShardScript, string Deploy, string RestartHost);
-public sealed record HostProfile(string GameDirectory, string World, int Port, HostBot? Bot, HostUpdate? Update = null, HostControl? Control = null);
+public sealed record HostProfile(string GameDirectory, string World, int Port, HostBot? Bot, HostUpdate? Update = null, HostControl? Control = null,
+    string Name = LocalHosting.DefaultGameName, IReadOnlyList<HostGame>? Games = null, string? GamesProblem = null) {
+    public IReadOnlyList<HostGame> OtherGames => Games ?? [];
+}
+// Another game this host can run besides the one at the top of host.json (host.json "games"). Each
+// is written out in full so it can be switched on later, but this launcher only runs the top game:
+// a game here is never started, and one marked enabled is shown as a problem, not run.
+public sealed record HostGame(string Id, string Name, bool Enabled, string GameDirectory, string World, int Port, string? Group);
 // One answer from the control script. Busy means an action is still running in its worker.
 public sealed record ControlAnswer(bool Ok, string Message, bool Busy);
 
 public static class LocalHosting {
     public const string MenuKey = "H";
     public const string FileName = "host.json";
+    public const string DefaultGameName = "Civ13";
     // shard_group.py MAX_REGIONS: the most regions a group holds, so every list of them reads them all.
     public const int MaxRegions = 512;
     public static string Menu => MenuKey + ": Host local DreamDaemon server";
@@ -84,7 +92,67 @@ public static class LocalHosting {
             using var botProfile = JsonDocument.Parse(File.ReadAllText(profile));
             bot = new HostBot(php, botRoot, profile, Port(botProfile.RootElement, "http_port"));
         }
-        return new HostProfile(game, world, port, bot, update, control);
+        var name = Str(json, "name") is { Length: > 0 } label ? label : DefaultGameName;
+        // A mistake in the other games never stops the top game from being hosted.
+        IReadOnlyList<HostGame> games = [];
+        string? gamesProblem = null;
+        try { games = Games(json, name, port, control?.Group?.Config); }
+        catch (InvalidDataException e) { gamesProblem = e.Message; }
+        return new HostProfile(game, world, port, bot, update, control, name, games, gamesProblem);
+    }
+
+    // host.json "games": optional, and launchers before 2.1 skip it, so schema 1 is unchanged.
+    // A game that is off only needs absolute paths (its build or group may not exist yet); one that is
+    // on must point at a real folder, .dmb and group config, like the top game.
+    private static IReadOnlyList<HostGame> Games(JsonElement json, string mainName, int mainPort, string? mainGroup) {
+        if (!json.TryGetProperty("games", out var list) || list.ValueKind == JsonValueKind.Null) return [];
+        if (list.ValueKind != JsonValueKind.Array) throw new InvalidDataException("host.json games must be a list.");
+        var games = new List<HostGame>();
+        var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { mainName };
+        var ports = new HashSet<int> { mainPort };
+        foreach (var entry in list.EnumerateArray()) {
+            if (entry.ValueKind != JsonValueKind.Object) throw new InvalidDataException("host.json games entries must be objects.");
+            var id = Text(entry, "id");
+            if (!System.Text.RegularExpressions.Regex.IsMatch(id, "^[a-z0-9][a-z0-9-]{0,39}$"))
+                throw new InvalidDataException("host.json games id must be lowercase letters, digits and dashes.");
+            if (!ids.Add(id)) throw new InvalidDataException($"host.json games lists {id} twice.");
+            var name = Text(entry, "name");
+            if (!names.Add(name)) throw new InvalidDataException($"host.json games name {name} is already used.");
+            if (!entry.TryGetProperty("enabled", out var flag) || flag.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                throw new InvalidDataException($"host.json games {id} needs enabled: true or false.");
+            var enabled = flag.ValueKind == JsonValueKind.True;
+            var directory = Text(entry, "game_directory");
+            var world = Text(entry, "world");
+            if (Path.GetFileName(world) != world || !world.EndsWith(".dmb", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"host.json games {id} world must name a .dmb file.");
+            var port = Port(entry, "port");
+            if (!ports.Add(port)) throw new InvalidDataException($"host.json games {id} port {port} is already used by another game.");
+            var group = Str(entry, "group");
+            if (enabled) {
+                directory = AbsoluteDirectory(directory, $"games {id} game_directory");
+                if (!File.Exists(Path.Combine(directory, world))) throw new InvalidDataException($"host.json games {id} world must be built in its game_directory.");
+                if (group != null) group = AbsoluteFile(group, $"games {id} group");
+            } else {
+                if (!Path.IsPathFullyQualified(directory)) throw new InvalidDataException($"host.json games {id} game_directory must be an absolute folder.");
+                if (group != null && !Path.IsPathFullyQualified(group)) throw new InvalidDataException($"host.json games {id} group must be an absolute file.");
+            }
+            if (group != null && mainGroup != null && string.Equals(Path.GetFullPath(group), mainGroup, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"host.json games {id} group is the top game's group.");
+            games.Add(new HostGame(id, name, enabled, Path.GetFullPath(directory), world, port, group is null ? null : Path.GetFullPath(group)));
+        }
+        return games;
+    }
+
+    // One line per game for the setup details and the console: the top game runs here, the rest wait.
+    public static IReadOnlyList<string> GameLines(HostProfile host) {
+        var lines = new List<string> { $"{host.Name}: enabled, run by this launcher (port {host.Port})." };
+        foreach (var game in host.OtherGames)
+            lines.Add(game.Enabled
+                ? $"{game.Name}: marked enabled, but this launcher runs only {host.Name}; nothing was started for it."
+                : $"{game.Name}: disabled (port {game.Port}{(game.Group != null ? ", group " + Path.GetFileName(game.Group) : "")}, {game.GameDirectory}).");
+        if (host.GamesProblem != null) lines.Add("Other games ignored: " + host.GamesProblem);
+        return lines;
     }
 
     // The hosted world is always listed publicly on the BYOND hub.
