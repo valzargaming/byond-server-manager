@@ -135,6 +135,45 @@ static class LocalHostingTests {
         started.Clear();
         LocalHosting.Run(host, @"C:\BYOND\bin", _ => false, started.Add);
         Require(host.Bot is null && started.Count == 1 && started[0].ArgumentList.Contains("-public") && !started[0].ArgumentList.Contains("-invisible"), "server-only profile changed");
+        Require(host.Name == LocalHosting.DefaultGameName && host.OtherGames.Count == 0 && host.GamesProblem is null, "a host.json without games has no other games");
+
+        // Other games: written out in full, never started by this launcher, and a mistake in them keeps the top game hosted.
+        var absent = Path.Combine(dir, "not built yet");
+        var tdmGroup = Path.Combine(dir, "tdm.json");
+        Write(new { schema = 1, name = "Persistence", game_directory = game, world = "civ13.dmb", port = 1714, games = new object[] {
+            new { id = "tdm", name = "TDM", enabled = false, game_directory = absent, world = "region.dmb", port = 1914, group = tdmGroup },
+            new { id = "pocket-stronghold", name = "Pocket Stronghold", enabled = false, game_directory = absent, world = "tgstation.dmb", port = 1920 } } });
+        host = LocalHosting.Load(launcher)!;
+        Require(host.Name == "Persistence" && host.GamesProblem is null && host.OtherGames.Select(g => g.Id).SequenceEqual(["tdm", "pocket-stronghold"])
+            && host.OtherGames.All(g => !g.Enabled) && host.OtherGames[0].Group == tdmGroup && host.OtherGames[1].Group is null, "other games not read");
+        var gameLines = LocalHosting.GameLines(host);
+        Require(gameLines.Count == 3 && gameLines[0].StartsWith("Persistence: enabled") && gameLines[1].StartsWith("TDM: disabled")
+            && gameLines[2].StartsWith("Pocket Stronghold: disabled"), "game lines: " + string.Join(" | ", gameLines));
+        started.Clear();
+        LocalHosting.Run(host, @"C:\BYOND\bin", _ => false, started.Add);
+        Require(started.Count == 1 && started[0].ArgumentList[0] == "civ13.dmb" && started[0].ArgumentList[1] == "1714", "a disabled game was started");
+        void GamesProblem(object games, string message) {
+            Write(new { schema = 1, game_directory = game, world = "civ13.dmb", port = 1714, games });
+            var loaded = LocalHosting.Load(launcher)!;
+            assertions++;
+            if (loaded.GamesProblem is null || loaded.OtherGames.Count != 0 || loaded.Port != 1714)
+                throw new Exception("Local hosting negative control accepted: " + message);
+        }
+        GamesProblem(new object[] { new { id = "tdm", name = "TDM", game_directory = absent, world = "region.dmb", port = 1914 } }, "a game without enabled");
+        GamesProblem(new object[] { new { id = "tdm", name = "TDM", enabled = false, game_directory = absent, world = "region.dmb", port = 1714 } }, "a game on the top game's port");
+        GamesProblem(new object[] { new { id = "tdm", name = "TDM", enabled = false, game_directory = "relative", world = "region.dmb", port = 1914 } }, "a relative game folder");
+        GamesProblem(new object[] { new { id = "tdm", name = "TDM", enabled = true, game_directory = absent, world = "region.dmb", port = 1914 } }, "an enabled game with no build");
+        GamesProblem(new object[] { new { id = "TDM!", name = "TDM", enabled = false, game_directory = absent, world = "region.dmb", port = 1914 } }, "an id that is not a plain name");
+        GamesProblem(new object[] { new { id = "a", name = "A", enabled = false, game_directory = absent, world = "a.dmb", port = 1914 },
+            new { id = "a", name = "B", enabled = false, game_directory = absent, world = "b.dmb", port = 1915 } }, "a game listed twice");
+        GamesProblem("tdm", "games that is not a list");
+        Write(new { schema = 1, game_directory = game, world = "civ13.dmb", port = 1714, games = new object[] {
+            new { id = "ps", name = "Pocket Stronghold", enabled = true, game_directory = game, world = "civ13.dmb", port = 1920 } } });
+        host = LocalHosting.Load(launcher)!;
+        Require(host.OtherGames[0].Enabled && LocalHosting.GameLines(host)[1].Contains("nothing was started"), "an enabled other game is reported, not run");
+        started.Clear();
+        LocalHosting.Run(host, @"C:\BYOND\bin", _ => false, started.Add);
+        Require(started.Count == 1 && started[0].ArgumentList[1] == "1714", "an enabled other game was started");
 
         var git = Path.Combine(dir, "git.exe");
         File.WriteAllText(git, "");

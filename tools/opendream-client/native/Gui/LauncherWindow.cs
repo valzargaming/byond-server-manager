@@ -467,6 +467,7 @@ internal sealed partial class LauncherWindow : Form {
             "If the world above is one of its regions, it is shown and run as that region.");
         else lines.Add("Update before start: " + (profile.Update is { } update ? $"fast-forward to origin/{update.Branch} and rebuild" : "off"));
         lines.Add("Civilizationbot: " + (profile.Bot != null ? "started with the server if it is not running; see the Civilizationbot tab" : "not configured"));
+        if (profile.OtherGames.Count > 0 || profile.GamesProblem != null) lines.Add("Games:" + Environment.NewLine + string.Join(Environment.NewLine, LocalHosting.GameLines(profile)));
         return string.Join(Environment.NewLine + Environment.NewLine, lines);
     }
 
@@ -586,6 +587,7 @@ internal sealed partial class LauncherWindow : Form {
         try { host = LocalHosting.Load(root); }
         catch (Exception e) when (e is InvalidDataException or JsonException or IOException) { Console.WriteLine("Local hosting disabled: " + e.Message); }
         if (host != null) {
+            if (host.OtherGames.Count > 0 || host.GamesProblem != null) foreach (var line in LocalHosting.GameLines(host)) Console.WriteLine(line);
             AddHostTabs(host);
             StartPhonePanel(host);
             if (host.Control != null || host.Bot != null) _ = CheckAllUpdates();

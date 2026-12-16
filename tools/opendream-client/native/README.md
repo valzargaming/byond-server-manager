@@ -204,6 +204,32 @@ and its phase) that refreshes every five seconds while an action runs. Only the
 action name reaches the script. `tests/LocalHostingTests.cs` injects process
 starts, update steps, control answers and port probes, so it launches nothing.
 
+### Other games on the same host
+
+`host.json` describes one game: the one the **Host server** tab runs. An optional
+`"name"` labels it (default `Civ13`), and an optional `"games"` list writes out the
+other games this host can run, so they are ready to switch on later:
+
+```json
+"name": "Persistence",
+"games": [
+  {"id": "tdm", "name": "TDM", "enabled": false, "game_directory": "D:/Civ13Regions/tdm/barracks",
+   "world": "region.dmb", "port": 1914, "group": "D:/Civ13Regions/tdm.json"},
+  {"id": "pocket-stronghold", "name": "Pocket Stronghold", "enabled": false,
+   "game_directory": "D:/GitHub/Pocket-Stronghold-13", "world": "tgstation.dmb", "port": 1920}
+]
+```
+
+Each entry needs `id` (lowercase, digits and dashes), `name`, `enabled`,
+`game_directory`, `world` (a `.dmb`) and `port`; `group` is an optional shard-group
+config. Names, ids and ports must not repeat, and no game may use the top game's
+port or group. A disabled game only needs absolute paths, because its build or group
+folder may not exist yet; an enabled one must point at a built world. This launcher
+never starts a game from the list: it lists each one under **Games** in the setup
+details and in the console, and one marked enabled is reported as not run. A mistake
+in the list is reported the same way and never stops the top game from being
+hosted. Launchers before 2.1 skip both keys, so schema 1 is unchanged.
+
 ### Reading the Host server tab
 
 The top of the tab is a status board with one row per region (or one row for a
