@@ -24,3 +24,19 @@ published from Civ13/Civ13.
 
 Existing hosts keep working unchanged; see [MIGRATION.md](MIGRATION.md) for what
 stays the same and how installed launchers move over to updates from here.
+
+## CI
+
+Every pull request (any base branch) and every push to `main` runs these; a new
+push to a pull request cancels that pull request's older run. Actions are pinned
+to full commit SHAs with the version in a comment.
+
+| Workflow | Runs when | Checks |
+| --- | --- | --- |
+| Repository checks | always | actionlint on workflows, JSON and Python syntax, PowerShell syntax, `Test-Launcher.ps1` and `Test-LauncherUpdate.ps1` |
+| Native Windows launcher | launcher, Core, BYOND pin or channel changes | release controls, single-file build, packaged commands, tab renders, updater replacement, management and social contracts |
+| Offline server management contracts | server-management, manager log or management UI changes | contracts, manager playbook tests (`Manager.Tests`), log projection and presentation, on Linux and Windows |
+| Offline native social companion | companion or social changes | provider build, injected contracts, companion pipe tests |
+
+Run the manager tests locally with
+`dotnet run --project tools/server-management/Manager.Tests` (.NET 8 SDK).
