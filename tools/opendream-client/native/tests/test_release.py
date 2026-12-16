@@ -17,7 +17,7 @@ BYOND = json.loads((Path(__file__).resolve().parents[3] / 'byond/version.json').
 
 
 def event(prerelease=False):
-    return {'action': 'published', 'repository': {'full_name': 'Civ13/Civ13'},
+    return {'action': 'published', 'repository': {'full_name': 'valzargaming/byond-server-manager'},
             'release': {'id': 123, 'tag_name': 'launcher-v1.0.0', 'draft': False, 'prerelease': prerelease}}
 
 
@@ -90,7 +90,7 @@ class FakeGitHub:
             self.assets[path.name] = {'data': data, 'metadata': {
                 'name': path.name, 'state': 'uploaded', 'size': len(data),
                 'digest': 'sha256:' + hashlib.sha256(data).hexdigest(),
-                'browser_download_url': f'https://github.com/Civ13/Civ13/releases/download/{quote(tag, safe="")}/{path.name}'}}
+                'browser_download_url': f'https://github.com/valzargaming/byond-server-manager/releases/download/{quote(tag, safe="")}/{path.name}'}}
             if self.fail_upload:
                 raise release.ApiError('simulated interrupted upload')
 
@@ -254,7 +254,7 @@ class ReleaseTests(unittest.TestCase):
     def old_feed(self):
         self.api.parent = 'f' * 40
         self.api.feeds[self.api.parent] = {'schema': 1, 'version': '0.9.0',
-            'url': 'https://github.com/Civ13/Civ13/releases/download/old/Civ13.exe', 'sha256': '0' * 64}
+            'url': 'https://github.com/valzargaming/byond-server-manager/releases/download/old/Civ13.exe', 'sha256': '0' * 64}
 
     def test_toolchain_cache_namespace_never_produces_a_launcher_plan(self):
         for prerelease in (False, True):

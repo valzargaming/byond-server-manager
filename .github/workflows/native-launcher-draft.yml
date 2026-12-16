@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       source_commit:
-        description: Exact successfully tested launcher commit already on master
+        description: Exact successfully tested launcher commit already on main
         required: true
         type: string
       build_run_id:
@@ -18,7 +18,7 @@ permissions:
   contents: read
 jobs:
   stage:
-    if: github.repository == 'Civ13/Civ13' && github.ref == 'refs/heads/master'
+    if: github.repository == 'valzargaming/byond-server-manager' && github.ref == 'refs/heads/main'
     runs-on: windows-latest
     permissions:
       actions: read
@@ -43,20 +43,20 @@ jobs:
             throw 'Expected a full source SHA and numeric run and draft IDs.'
           }
           git merge-base --is-ancestor $env:SOURCE_COMMIT HEAD
-          if ($LASTEXITCODE -ne 0) { throw 'The build source must already be on master.' }
+          if ($LASTEXITCODE -ne 0) { throw 'The build source must already be on main.' }
           git checkout --detach $env:SOURCE_COMMIT
           if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD) -cne $env:SOURCE_COMMIT) {
             throw 'Draft source checkout failed.'
           }
-          $raw = gh api "repos/Civ13/Civ13/actions/runs/$env:BUILD_RUN_ID"
+          $raw = gh api "repos/valzargaming/byond-server-manager/actions/runs/$env:BUILD_RUN_ID"
           if ($LASTEXITCODE -ne 0) { throw 'Could not read the Windows build run.' }
           $run = $raw | ConvertFrom-Json
           if ($run.head_sha -cne $env:SOURCE_COMMIT -or $run.conclusion -cne 'success' -or
               $run.status -cne 'completed' -or $run.path -cne '.github/workflows/native-launcher.yml' -or
-              $run.head_repository.full_name -ine 'Civ13/Civ13') {
+              $run.head_repository.full_name -ine 'valzargaming/byond-server-manager') {
             throw 'Expected the successful native Windows validation workflow on the exact source SHA.'
           }
-          $raw = gh api "repos/Civ13/Civ13/actions/runs/$env:BUILD_RUN_ID/artifacts?name=Civ13-Windows-launcher-$env:SOURCE_COMMIT"
+          $raw = gh api "repos/valzargaming/byond-server-manager/actions/runs/$env:BUILD_RUN_ID/artifacts?name=Civ13-Windows-launcher-$env:SOURCE_COMMIT"
           if ($LASTEXITCODE -ne 0) { throw 'Could not read Windows build artifact metadata.' }
           $inventory = $raw | ConvertFrom-Json
           if ($inventory.total_count -ne 1 -or $inventory.artifacts[0].expired -ne $false -or
