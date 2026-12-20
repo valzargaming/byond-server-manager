@@ -1,0 +1,40 @@
+name: BYOND pin
+# The launcher embeds tools/byond/version.json, so installed launchers only get a
+# new pin from a new release. Fails when the pin drifts from Civ13's servers or
+# changes without a launcher version bump. Runs daily too, to catch a server
+# re-pin that this repository has not followed yet.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('{0}-run-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  pin:
+    name: Launcher BYOND pin matches the servers and ships in a release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Unit tests
+        run: python3 -m unittest tools/byond/test_check_pin.py -v
+      - name: Pin equals Civ13/Civ13 master
+        run: python3 tools/byond/check_pin.py --servers
+      - name: A pin change bumps the launcher version
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "$BASE" ] || [ "$BASE" = 0000000000000000000000000000000000000000 ]; then
+            echo "No base commit to compare."; exit 0
+          fi
+          python3 tools/byond/check_pin.py --base "$BASE"

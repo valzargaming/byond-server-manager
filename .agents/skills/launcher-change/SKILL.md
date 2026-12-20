@@ -21,6 +21,13 @@ description: Change the Civ13 launcher or server-management library safely - whe
   `tools/opendream-client/native/version.json` and
   `tools/opendream-client/native/Civ13.Launcher.csproj` (`<Version>`); CI
   rejects a mismatch. Use the next minor for features, the next patch for fixes.
+- A BYOND re-pin (`tools/byond/version.json`) is a change that ships in the
+  executable: the launcher embeds the pin at build time, so installed launchers
+  keep the old pin until a new release. Copy Civ13/Civ13's file byte for byte,
+  bump the patch version, and hand the maintainer release steps
+  (`launcher-release`). The `BYOND pin` workflow (`tools/byond/check_pin.py`)
+  fails a pin that differs from Civ13 master or changes without a version bump,
+  and runs daily to catch a server re-pin not followed here yet.
 - Keep host compatibility (AGENTS.md): `%LOCALAPPDATA%\Civ13`, `host.json`
   schema 1 and host script paths from `host.json` stay as they are, or the
   change carries an automatic migration and a test.
@@ -45,6 +52,7 @@ Install the .NET 8 SDK (in a Linux cloud session:
 | --- | --- |
 | Anything | `git ls-files -z '*.json' \| xargs -0 -n1 python3 -m json.tool > /dev/null` and the Python syntax check from `repository-checks.yml` |
 | Manager library | `dotnet run --project tools/server-management/Manager.Tests` |
+| BYOND pin | `python3 -m unittest tools/byond/test_check_pin.py` and `python3 tools/byond/check_pin.py --servers --base origin/main` |
 | Release script | `python3 -m unittest discover -s tools/opendream-client/native/tests -p test_release.py -v` |
 | Launcher (Windows) | `./tools/opendream-client/native/Build.ps1 -Dotnet <dotnet> -Python <python>`, then `dotnet run --project tools/opendream-client/native/tests/Launcher.Tests.csproj -- tools/opendream-client/native/publish/Civ13.exe <version>` |
 | PowerShell scripts | `tools/opendream-client/Test-Launcher.ps1` and `Test-LauncherUpdate.ps1` |
