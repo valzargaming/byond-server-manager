@@ -68,7 +68,7 @@ std::unique_ptr<TokenStore> windows_token_store() {
     return nullptr;
   std::wstring folder = std::wstring(base) + L"\\Civ13";
   CreateDirectoryW(folder.c_str(), nullptr);
-  // Not social\\: that folder beside Civ13.exe is the companion install, replaced
+  // Not social\: that folder beside Civ13.exe is the companion install, replaced
   // on update and removed when the player turns it off.
   return std::make_unique<WindowsTokenStore>(folder + L"\\discord-social");
 }
