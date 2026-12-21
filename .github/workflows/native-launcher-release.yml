@@ -19,7 +19,8 @@ jobs:
     # Never use a dispatch ref or caller-supplied tag as release build source.
     if: >-
       (github.event_name == 'release' &&
-       !startsWith(github.event.release.tag_name, 'byond-toolchain-cache-')) ||
+       !startsWith(github.event.release.tag_name, 'byond-toolchain-cache-') &&
+       !startsWith(github.event.release.tag_name, 'social-sdk-runtime-')) ||
       (github.event_name == 'workflow_dispatch' && github.repository == 'Civ13/Civ13' &&
        github.ref == 'refs/heads/master' && inputs.recover_1_5_53 == true)
     runs-on: windows-latest
