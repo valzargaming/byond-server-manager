@@ -287,30 +287,27 @@ internal sealed partial class LauncherWindow : Form {
     }
 
     private Control BuildFooter() {
-        var footer = new TableLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, ColumnCount = 2, Padding = new Padding(10, 6, 10, 8) };
-        footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        var community = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0) };
-        community.Controls.Add(new Label { Text = "Community:", AutoSize = true, Margin = new Padding(0, 3, 6, 0) });
+        // FooterPanel wraps its controls onto more rows in a narrow window, so none is cut off.
+        var footer = new FooterPanel { Dock = DockStyle.Bottom, AutoSize = true, Padding = new Padding(10, 6, 10, 8) };
+        footer.AddLink(new Label { Text = "Community:", AutoSize = true, Margin = new Padding(0, 3, 6, 0) });
         foreach (var (key, link) in CommunityLinks.Items) {
             var label = new LinkLabel { Text = link.Label, AutoSize = true, Margin = new Padding(0, 3, 14, 0) };
             label.LinkClicked += (_, _) => CommunityLinks.TryOpen(key, start => { using var browser = Process.Start(start); }, Console.Out);
-            community.Controls.Add(label);
+            footer.AddLink(label);
         }
         // Operator tools stay out of the main view.
-        var tools = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0), Anchor = AnchorStyles.Right };
         discordBox.CheckedChanged += (_, _) => SetDiscordPresence(discordBox.Checked, true);
-        tools.Controls.Add(discordBox);
+        footer.AddTool(discordBox);
         joinButtonBox.CheckedChanged += async (_, _) => await SetCompanion(joinButtonBox.Checked);
-        tools.Controls.Add(joinButtonBox);
+        footer.AddTool(joinButtonBox);
         voiceBox.CheckedChanged += async (_, _) => await SetVoice(voiceBox.Checked);
-        tools.Controls.Add(voiceBox);
+        footer.AddTool(voiceBox);
         friendsLink.LinkClicked += (_, _) => ShowFriends();
-        tools.Controls.Add(friendsLink);
+        footer.AddTool(friendsLink);
         teamChatLink.LinkClicked += (_, _) => ShowTeamChat();
-        tools.Controls.Add(teamChatLink);
+        footer.AddTool(teamChatLink);
         signInLink.LinkClicked += async (_, _) => await ToggleSignIn();
-        tools.Controls.Add(signInLink);
+        footer.AddTool(signInLink);
         var dataFolder = new LinkLabel { Text = "Launcher data folder", AutoSize = true, Margin = new Padding(0, 3, 14, 0) };
         dataFolder.LinkClicked += (_, _) => Open(new ProcessStartInfo(root) { UseShellExecute = true }, "the launcher data folder");
         manageLink.Margin = new Padding(0, 3, 0, 0);
@@ -319,10 +316,8 @@ internal sealed partial class LauncherWindow : Form {
             using var dialog = new ManagementDialog();
             LauncherSkin.Show(dialog, this);
         };
-        tools.Controls.Add(dataFolder);
-        tools.Controls.Add(manageLink);
-        footer.Controls.Add(community, 0, 0);
-        footer.Controls.Add(tools, 1, 0);
+        footer.AddTool(dataFolder);
+        footer.AddTool(manageLink);
         return footer;
     }
 

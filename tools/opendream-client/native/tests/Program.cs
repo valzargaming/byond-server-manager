@@ -135,6 +135,7 @@ try {
     assertions += await HostStatusTests.Run(root);
     assertions += await TopicPacingTests.Run(root);
     assertions += LauncherLogWriterTests.Run();
+    assertions += FooterFlowTests.Run();
     assertions += LocalHostingTests.Run(root);
     assertions += LocalBotTests.Run(root);
     assertions += ProcessSafetyTests.Run(root);
