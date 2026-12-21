@@ -2,8 +2,9 @@ name: Attach Social SDK companion to launcher release
 # civ13-social.zip (the opt-in Social SDK companion) beside Civ13.exe on a
 # launcher release. Separate from the launcher deploy, so the update feed never
 # waits on it. With no runtime pinned in companion/sdk-runtime.json it builds
-# and tests the companion but attaches nothing. Dispatch it with an existing
-# launcher tag to attach the zip to a release published earlier.
+# and tests the companion but attaches nothing. Dispatch it from main with an
+# existing launcher tag to attach main's companion to a release published
+# earlier (the companion speaks the same wire version as launchers from 2.2.0).
 on:
   release:
     types: [published]
@@ -22,7 +23,8 @@ jobs:
   attach:
     if: >-
       github.repository == 'valzargaming/byond-server-manager' &&
-      startsWith(github.event.release.tag_name || inputs.tag, 'launcher-v')
+      startsWith(github.event.release.tag_name || inputs.tag, 'launcher-v') &&
+      (github.event_name == 'release' || github.ref == 'refs/heads/main')
     runs-on: windows-latest
     timeout-minutes: 15
     permissions:
@@ -40,7 +42,8 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $release.draft -ne $false -or $release.tag_name -cne $env:TAG) { throw 'Expected a published release for the tag.' }
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: refs/tags/${{ env.TAG }}
+          # A release builds its own tag; a dispatch builds main (its own ref).
+          ref: ${{ github.event_name == 'release' && format('refs/tags/{0}', env.TAG) || github.sha }}
           persist-credentials: false
       - name: Companion contracts (no SDK files)
         shell: pwsh
