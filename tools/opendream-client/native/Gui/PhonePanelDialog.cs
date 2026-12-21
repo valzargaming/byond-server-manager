@@ -52,7 +52,7 @@ internal sealed class PhonePanelDialog : Form {
         state.Font = new Font(Font, FontStyle.Bold);
 
         var layout = new TableLayoutPanel { AutoSize = true, ColumnCount = 1, Padding = new Padding(12) };
-        layout.Controls.Add(Note("Shows the Host tab's region board on a phone on the home Wi-Fi. It only reads; stopping it never touches a server.",
+        layout.Controls.Add(Note("Shows the Host tab's region board on a phone on the home Wi-Fi. Stopping the panel never touches a server.",
             new Padding(0, 0, 0, 8)));
         layout.Controls.Add(state);
         var run = new FlowLayoutPanel { AutoSize = true, Margin = new Padding(0) };
