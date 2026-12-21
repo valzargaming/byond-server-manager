@@ -89,7 +89,7 @@ social entry points answers SocialStatus unsupported. The launcher asks for mode
 Sign-in happens inside the companion with the SDK's public-client OAuth flow
 (PKCE, `Client::Authorize`, then `GetToken`/`RefreshToken`); the launcher never
 sees a token. Only the refresh token is kept, encrypted with DPAPI for the
-current Windows user in `%LOCALAPPDATA%\Civ13\social\discord-signin.bin`;
+current Windows user in `%LOCALAPPDATA%\Civ13\discord-social\discord-signin.bin`;
 Sign out deletes it. A refused refresh deletes it too. The application must
 allow public clients in the Discord Developer Portal for this to work.
 

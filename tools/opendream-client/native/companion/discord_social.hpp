@@ -18,7 +18,7 @@ public:
 };
 
 #ifdef _WIN32
-// %LOCALAPPDATA%\Civ13\social\discord-signin.bin, encrypted with DPAPI for
+// %LOCALAPPDATA%\Civ13\discord-social\discord-signin.bin, encrypted with DPAPI for
 // the current Windows user. Null when LOCALAPPDATA is unavailable.
 std::unique_ptr<TokenStore> windows_token_store();
 #endif

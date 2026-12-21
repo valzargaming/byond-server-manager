@@ -1,5 +1,5 @@
 // The companion's saved Discord sign-in: a refresh token encrypted with DPAPI
-// (CurrentUser) under %LOCALAPPDATA%\Civ13\social. Nothing is logged.
+// (CurrentUser) under %LOCALAPPDATA%\Civ13\discord-social. Nothing is logged.
 #include "discord_social.hpp"
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -68,6 +68,8 @@ std::unique_ptr<TokenStore> windows_token_store() {
     return nullptr;
   std::wstring folder = std::wstring(base) + L"\\Civ13";
   CreateDirectoryW(folder.c_str(), nullptr);
-  return std::make_unique<WindowsTokenStore>(folder + L"\\social");
+  // Not social\\: that folder beside Civ13.exe is the companion install, replaced
+  // on update and removed when the player turns it off.
+  return std::make_unique<WindowsTokenStore>(folder + L"\\discord-social");
 }
 } // namespace civ13::social
