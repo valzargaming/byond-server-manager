@@ -1,6 +1,7 @@
 name: Attach Social SDK companion to launcher release
-# civ13-social.zip (the opt-in Social SDK companion) beside Civ13.exe on a
-# launcher release. Separate from the launcher deploy, so the update feed never
+# civ13-social.zip (the opt-in Social SDK companion) and civ13-voice.zip (the
+# voice app: region voice, team radio and team chat) beside Civ13.exe on a
+# launcher release; the launcher installs and updates them from there. Separate from the launcher deploy, so the update feed never
 # waits on it. With no runtime pinned in companion/sdk-runtime.json it builds
 # and tests the companion but attaches nothing. Dispatch it from main with an
 # existing launcher tag to attach main's companion to a release published
@@ -48,12 +49,14 @@ jobs:
       - name: Companion contracts (no SDK files)
         shell: pwsh
         run: ./tools/opendream-client/native/companion/Build-Offline.ps1
-      - name: Verify the pinned SDK runtime and pack civ13-social.zip
+      - name: Verify the pinned SDK runtime and pack civ13-social.zip and civ13-voice.zip
         shell: pwsh
         run: |
           $result = Join-Path $env:RUNNER_TEMP 'companion-zip.txt'
-          ./tools/opendream-client/native/companion/Stage-Release.ps1 -Result $result
+          $voice = Join-Path $env:RUNNER_TEMP 'voice-zip.txt'
+          ./tools/opendream-client/native/companion/Stage-Release.ps1 -Result $result -VoiceResult $voice
           "CIV13_COMPANION_ZIP=$(Get-Content -LiteralPath $result -Raw)" >> $env:GITHUB_ENV
+          "CIV13_VOICE_ZIP=$(Get-Content -LiteralPath $voice -Raw)" >> $env:GITHUB_ENV
       - name: Attach civ13-social.zip to the release (never overwrites)
         if: env.CIV13_COMPANION_ZIP != ''
         shell: pwsh
@@ -67,3 +70,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $hash = (Get-FileHash -LiteralPath $env:CIV13_COMPANION_ZIP -Algorithm SHA256).Hash.ToLowerInvariant()
           Write-Output "Attached civ13-social.zip sha256:$hash"
+      - name: Attach civ13-voice.zip to the release (never overwrites)
+        if: env.CIV13_VOICE_ZIP != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $existing = gh release view $env:TAG --repo valzargaming/byond-server-manager --json assets --jq '.assets[].name'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($existing -contains 'civ13-voice.zip') { Write-Output 'civ13-voice.zip is already attached; leaving it.'; exit 0 }
+          gh release upload $env:TAG $env:CIV13_VOICE_ZIP --repo valzargaming/byond-server-manager
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash -LiteralPath $env:CIV13_VOICE_ZIP -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Output "Attached civ13-voice.zip sha256:$hash"
