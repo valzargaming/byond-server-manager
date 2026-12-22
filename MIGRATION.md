@@ -10,7 +10,7 @@ because nothing the launcher reads depends on where its source code lives.
 | --- | --- | --- |
 | Launcher data (`host.json`, settings, phone panel settings and devices, status requests) | `%LOCALAPPDATA%\Civ13` (or the root passed on the command line) | No. The folder name is kept on purpose. |
 | Manager journal | the group's state folder (for example `D:\Civ13Regions\earth\manager\journal.jsonl`) | No. |
-| `host.json` | schema 1, absolute paths | No. Same parser (`tools/opendream-client/native/LocalHosting.cs`). |
+| `host.json` | schema 1, absolute paths | No. Same parser (`tools/launcher/native/LocalHosting.cs`). |
 | Host scripts | the Civ13 checkout named by `control.script` (for example `D:\GitHub\Civ13\scripts\gaia-host\gaia_host.py`), with `scripts/shard-group`, `scripts/windows/host` and `tools/transfer_storage` beside it | No. The scripts stay in Civ13/Civ13; the launcher calls them by absolute path. |
 | Group configs (`earth.json`, `tdm.json`) and region folders | wherever the host keeps them | No. The launcher only passes their paths to the host scripts. |
 | Installed `Civ13.exe` | the install folder | No. Same file name and version line. |
