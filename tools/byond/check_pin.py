@@ -18,8 +18,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PIN = 'tools/byond/version.json'
-LAUNCHER = 'tools/opendream-client/native/version.json'
-CSPROJ = 'tools/opendream-client/native/Civ13.Launcher.csproj'
+LAUNCHER = 'tools/launcher/native/version.json'
+CSPROJ = 'tools/launcher/native/Civ13.Launcher.csproj'
 SERVERS = 'https://raw.githubusercontent.com/Civ13/Civ13/master/tools/byond/version.json'
 
 
