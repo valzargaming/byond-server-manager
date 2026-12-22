@@ -1,6 +1,6 @@
 # BYOND Server Manager - Agent guide
 
-This repository holds the Civ13 launcher (`tools/opendream-client/`, the
+This repository holds the Civ13 launcher (`tools/launcher/`, the
 Windows app in `native/`) and the server-management library
 (`tools/server-management/`). One launcher serves several BYOND games
 (Civ13 and Pocket Stronghold 13). Read [README.md](README.md) and
