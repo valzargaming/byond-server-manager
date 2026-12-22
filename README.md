@@ -9,7 +9,7 @@ The earlier history of these files stays in Civ13/Civ13.
 
 | Path | What |
 | --- | --- |
-| `tools/opendream-client/` | The launcher (`native/` is the Windows app) |
+| `tools/launcher/` | The launcher (`native/` is the Windows app) |
 | `tools/server-management/` | Manager library, transfer contract, tests |
 | `tools/manager-log-tests/` | Manager log fixture used by the launcher tests |
 | `tools/byond/version.json` | BYOND pin embedded in the launcher (copy of Civ13's) |
@@ -33,8 +33,8 @@ to full commit SHAs with the version in a comment.
 
 | Workflow | Runs when | Checks |
 | --- | --- | --- |
-| Repository checks | always | actionlint on workflows, JSON and Python syntax, PowerShell syntax, `Test-Launcher.ps1` and `Test-LauncherUpdate.ps1` |
-| Native Windows launcher | launcher, Core, BYOND pin or channel changes | release controls, single-file build, packaged commands, tab renders, updater replacement, management and social contracts |
+| Repository checks | always | actionlint on workflows, JSON and Python syntax, PowerShell syntax |
+| Native Windows launcher | launcher, Core or BYOND pin changes | release controls, single-file build, packaged commands, tab renders, updater replacement, management and social contracts |
 | Offline server management contracts | server-management, manager log or management UI changes | contracts, manager playbook tests (`Manager.Tests`), log projection and presentation, on Linux and Windows |
 | Offline native social companion | companion or social changes | provider build, injected contracts, companion pipe tests |
 

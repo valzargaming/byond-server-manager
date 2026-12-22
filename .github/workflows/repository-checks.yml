@@ -38,7 +38,7 @@ jobs:
           git ls-files -z '*.py' | xargs -0 -r python3 -c 'import sys, ast; [ast.parse(open(p, encoding="utf-8").read(), p) for p in sys.argv[1:]]'
 
   powershell:
-    name: PowerShell syntax and launcher script tests
+    name: PowerShell syntax
     runs-on: windows-latest
     timeout-minutes: 8
     steps:
@@ -58,8 +58,3 @@ jobs:
             }
           }
           if ($failed) { exit 1 }
-      - name: Script launcher install and update tests (isolated temp folders, no downloads)
-        shell: pwsh
-        run: |
-          ./tools/opendream-client/Test-Launcher.ps1
-          ./tools/opendream-client/Test-LauncherUpdate.ps1
