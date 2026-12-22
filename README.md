@@ -9,7 +9,7 @@ The earlier history of these files stays in Civ13/Civ13.
 
 | Path | What |
 | --- | --- |
-| `tools/opendream-client/` | The launcher (`native/` is the Windows app) |
+| `tools/launcher/` | The launcher (`native/` is the Windows app) |
 | `tools/server-management/` | Manager library, transfer contract, tests |
 | `tools/manager-log-tests/` | Manager log fixture used by the launcher tests |
 | `tools/byond/version.json` | BYOND pin embedded in the launcher (copy of Civ13's) |

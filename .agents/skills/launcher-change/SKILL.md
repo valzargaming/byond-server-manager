@@ -9,17 +9,17 @@ description: Change the Civ13 launcher or server-management library safely - whe
 
 | Path | What |
 | --- | --- |
-| `tools/opendream-client/native/` | Windows launcher (C#, .NET 8): `Program.cs`, `LocalHosting.cs` (host.json), `HostSettings.cs` (group configs), `Updater.cs`, `Gui/`, `WebPanel/` |
-| `tools/opendream-client/native/tests/` | Launcher tests and `test_release.py` |
-| `tools/opendream-client/channel.json` | Manifest whose SHA-256 `release.py` records in each release's metadata |
+| `tools/launcher/native/` | Windows launcher (C#, .NET 8): `Program.cs`, `LocalHosting.cs` (host.json), `HostSettings.cs` (group configs), `Updater.cs`, `Gui/`, `WebPanel/` |
+| `tools/launcher/native/tests/` | Launcher tests and `test_release.py` |
+| `tools/launcher/channel.json` | Manifest whose SHA-256 `release.py` records in each release's metadata |
 | `tools/server-management/` | Manager library (`Core`, `Manager`), `Manager.Tests`, transfer contract docs |
 | `tools/byond/version.json` | BYOND pin embedded in the launcher (copy of Civ13's) |
 
 ## Rules
 
 - A change that ships in the executable bumps the version in BOTH
-  `tools/opendream-client/native/version.json` and
-  `tools/opendream-client/native/Civ13.Launcher.csproj` (`<Version>`); CI
+  `tools/launcher/native/version.json` and
+  `tools/launcher/native/Civ13.Launcher.csproj` (`<Version>`); CI
   rejects a mismatch. Use the next minor for features, the next patch for fixes.
 - A BYOND re-pin (`tools/byond/version.json`) is a change that ships in the
   executable: the launcher embeds the pin at build time, so installed launchers
@@ -40,7 +40,7 @@ description: Change the Civ13 launcher or server-management library safely - whe
   `BoardAdvice` (`HostBoard.cs`).
 - Window layout and visual changes are an art and UI job; keep to existing
   controls and patterns otherwise.
-- While Civ13/Civ13 still has `tools/opendream-client/` and
+- While Civ13/Civ13 still has `tools/launcher/` and
   `tools/server-management/`, open a matching Civ13 PR with the same change.
 
 ## Checks
@@ -53,8 +53,8 @@ Install the .NET 8 SDK (in a Linux cloud session:
 | Anything | `git ls-files -z '*.json' \| xargs -0 -n1 python3 -m json.tool > /dev/null` and the Python syntax check from `repository-checks.yml` |
 | Manager library | `dotnet run --project tools/server-management/Manager.Tests` |
 | BYOND pin | `python3 -m unittest tools/byond/test_check_pin.py` and `python3 tools/byond/check_pin.py --servers --base origin/main` |
-| Release script | `python3 -m unittest discover -s tools/opendream-client/native/tests -p test_release.py -v` |
-| Launcher (Windows) | `./tools/opendream-client/native/Build.ps1 -Dotnet <dotnet> -Python <python>`, then `dotnet run --project tools/opendream-client/native/tests/Launcher.Tests.csproj -- tools/opendream-client/native/publish/Civ13.exe <version>` |
+| Release script | `python3 -m unittest discover -s tools/launcher/native/tests -p test_release.py -v` |
+| Launcher (Windows) | `./tools/launcher/native/Build.ps1 -Dotnet <dotnet> -Python <python>`, then `dotnet run --project tools/launcher/native/tests/Launcher.Tests.csproj -- tools/launcher/native/publish/Civ13.exe <version>` |
 
 The Windows-only steps run in the `Native Windows launcher` workflow when you
 cannot run them; say so in the PR. A green build is not a check of the live

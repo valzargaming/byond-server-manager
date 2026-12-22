@@ -48,13 +48,13 @@ jobs:
           persist-credentials: false
       - name: Companion contracts (no SDK files)
         shell: pwsh
-        run: ./tools/opendream-client/native/companion/Build-Offline.ps1
+        run: ./tools/launcher/native/companion/Build-Offline.ps1
       - name: Verify the pinned SDK runtime and pack civ13-social.zip and civ13-voice.zip
         shell: pwsh
         run: |
           $result = Join-Path $env:RUNNER_TEMP 'companion-zip.txt'
           $voice = Join-Path $env:RUNNER_TEMP 'voice-zip.txt'
-          ./tools/opendream-client/native/companion/Stage-Release.ps1 -Result $result -VoiceResult $voice
+          ./tools/launcher/native/companion/Stage-Release.ps1 -Result $result -VoiceResult $voice
           "CIV13_COMPANION_ZIP=$(Get-Content -LiteralPath $result -Raw)" >> $env:GITHUB_ENV
           "CIV13_VOICE_ZIP=$(Get-Content -LiteralPath $voice -Raw)" >> $env:GITHUB_ENV
       - name: Attach civ13-social.zip to the release (never overwrites)
