@@ -11,7 +11,6 @@ description: Change the Civ13 launcher or server-management library safely - whe
 | --- | --- |
 | `tools/launcher/native/` | Windows launcher (C#, .NET 8): `Program.cs`, `LocalHosting.cs` (host.json), `HostSettings.cs` (group configs), `Updater.cs`, `Gui/`, `WebPanel/` |
 | `tools/launcher/native/tests/` | Launcher tests and `test_release.py` |
-| `tools/launcher/channel.json` | Manifest whose SHA-256 `release.py` records in each release's metadata |
 | `tools/server-management/` | Manager library (`Core`, `Manager`), `Manager.Tests`, transfer contract docs |
 | `tools/byond/version.json` | BYOND pin embedded in the launcher (copy of Civ13's) |
 
