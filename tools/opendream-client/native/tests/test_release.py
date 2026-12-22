@@ -361,7 +361,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_dated_release_uses_exact_tag_version_config(self):
         payload = event()
-        payload['release']['tag_name'] = 'opendream-client-2026-10-14'
+        payload['release']['tag_name'] = 'game-client-2026-10-14'
         self.assertEqual(release.make_plan(payload, {'schema': 1, 'version': '1.0.0'}, HEAD, HEAD, BYOND)['version'], '1.0.0')
 
     def test_stable_no_downgrade_or_same_version_replacement(self):

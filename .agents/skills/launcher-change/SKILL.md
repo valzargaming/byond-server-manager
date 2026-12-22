@@ -11,7 +11,7 @@ description: Change the Civ13 launcher or server-management library safely - whe
 | --- | --- |
 | `tools/opendream-client/native/` | Windows launcher (C#, .NET 8): `Program.cs`, `LocalHosting.cs` (host.json), `HostSettings.cs` (group configs), `Updater.cs`, `Gui/`, `WebPanel/` |
 | `tools/opendream-client/native/tests/` | Launcher tests and `test_release.py` |
-| `tools/opendream-client/*.ps1` | Older script launcher and its tests |
+| `tools/opendream-client/channel.json` | Manifest whose SHA-256 `release.py` records in each release's metadata |
 | `tools/server-management/` | Manager library (`Core`, `Manager`), `Manager.Tests`, transfer contract docs |
 | `tools/byond/version.json` | BYOND pin embedded in the launcher (copy of Civ13's) |
 
@@ -55,7 +55,6 @@ Install the .NET 8 SDK (in a Linux cloud session:
 | BYOND pin | `python3 -m unittest tools/byond/test_check_pin.py` and `python3 tools/byond/check_pin.py --servers --base origin/main` |
 | Release script | `python3 -m unittest discover -s tools/opendream-client/native/tests -p test_release.py -v` |
 | Launcher (Windows) | `./tools/opendream-client/native/Build.ps1 -Dotnet <dotnet> -Python <python>`, then `dotnet run --project tools/opendream-client/native/tests/Launcher.Tests.csproj -- tools/opendream-client/native/publish/Civ13.exe <version>` |
-| PowerShell scripts | `tools/opendream-client/Test-Launcher.ps1` and `Test-LauncherUpdate.ps1` |
 
 The Windows-only steps run in the `Native Windows launcher` workflow when you
 cannot run them; say so in the PR. A green build is not a check of the live
