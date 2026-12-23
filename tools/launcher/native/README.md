@@ -223,7 +223,7 @@ details and in the console, and one marked enabled is reported as not run. A mis
 in the list is reported the same way and never stops the top game from being
 hosted. Launchers before 2.1 skip both keys, so schema 1 is unchanged.
 
-### A second server: the persistent station
+### More servers: the persistent station and Outbreak
 
 All regions > More > **Station server…** sets up the persistent orbital station as a
 server of its own beside the main world (`shard_group.py add-station`; what it is and
@@ -244,6 +244,11 @@ main world. The manager runs once per server, here and with `--manage`.
 and `LocalHosting.ServedGroups` reads it from there. `deploy.bat` gets the shown group in
 `CIV13_GROUP_CONFIG` and always the region's id with it, so host scripts from before that
 variable stop with "no region" instead of deploying the main world.
+
+**Outbreak server…** beside it does the same for Outbreak, the zombie survival mode
+(`shard_group.py add-outbreak`; `docs/outbreak.md` in Civ13). Its world writes its own
+records instead of a world save, so **Stop** waits until it has written them. Both can
+stand beside one main world.
 
 ### Reading the Host server tab
 

@@ -1059,10 +1059,20 @@ static class LocalHostingTests {
             && LocalHosting.LimitOf(GroupPorts.Step(host.Control!, "add-station")) == LocalHosting.LongLimit, "add-station argv");
         foreach (var unsafeStep in new Action[] { () => GroupPorts.Step(host.Control!, "add-station", "gaia"), () => GroupPorts.Step(host.Control!, "add-station", null, null, true, @"D:\bot\profile.json") })
             try { unsafeStep(); throw new Exception("unsafe add-station step accepted"); } catch (ArgumentException) { assertions++; }
-        var stationPlan = GroupPorts.RunAddStation(host.Control!, false, _ => (0, "{\"ok\": true, \"accepted\": false, \"plan\": {\"already\": false, \"steps\": [\"Write station.json.\"], \"problems\": [], \"warnings\": [\"Forward port 1901.\"]}}"));
+        var stationPlan = GroupPorts.RunAddBeside(host.Control!, "station", false, _ => (0, "{\"ok\": true, \"accepted\": false, \"plan\": {\"already\": false, \"steps\": [\"Write station.json.\"], \"problems\": [], \"warnings\": [\"Forward port 1901.\"]}}"));
         Require(stationPlan is { Ok: true, Accepted: false, Already: false } && stationPlan.Steps.Count == 1 && stationPlan.Warnings.Single() == "Forward port 1901.", "add-station plan parsed");
-        var oldCheckout = GroupPorts.RunAddStation(host.Control!, false, _ => (2, "shard_group.py: error: argument action: invalid choice: 'add-station' (choose from 'setup')"));
-        Require(!oldCheckout.Ok && oldCheckout.Error!.Contains("older than the station server"), "an older checkout says to update first");
+        foreach (var server in new[] { "station", "outbreak" }) {
+            var oldCheckout = GroupPorts.RunAddBeside(host.Control!, server, false, _ => (2, $"shard_group.py: error: argument action: invalid choice: 'add-{server}' (choose from 'setup')"));
+            Require(!oldCheckout.Ok && oldCheckout.Error!.Contains($"older than the {server} server"), "an older checkout says to update first");
+        }
+        // Outbreak is set up the same way, and both servers can stand beside one main world.
+        IReadOnlyList<string> asked = [];
+        var outbreakDone = GroupPorts.RunAddBeside(host.Control!, "outbreak", true, step => { asked = step.ArgumentList.ToList(); return (0, "{\"ok\": true, \"accepted\": true, \"plan\": {\"already\": false, \"steps\": [], \"problems\": [], \"warnings\": []}}"); });
+        Require(outbreakDone is { Ok: true, Accepted: true } && asked.SequenceEqual(new[] { "-I", "-B", shard, "--config", groupConfig, "add-outbreak", "--apply" }), "add-outbreak argv");
+        var outbreakConfig = Path.Combine(dir, "outbreak.json");
+        File.WriteAllText(outbreakConfig, "{\"group\": \"outbreak\", \"persistent\": false, \"regions\": [{\"id\": \"outbreak\", \"name\": \"Outbreak\", \"kind\": \"OUTBREAK\", \"port\": 1921}]}");
+        File.WriteAllText(groupConfig, JsonSerializer.Serialize(new { regions = new[] { new { id = "gaia", name = "Gaia" } }, also_serve = new[] { stationConfig, outbreakConfig } }));
+        Require(LocalHosting.ServedGroups(mainGroup).Groups.Select(group => group.Name).SequenceEqual([LocalHosting.MainWorld, "Extended Station", "Outbreak"]), "the station and Outbreak beside one main world");
         File.WriteAllText(profile, "[]");
         Reject(() => LocalHosting.Load(launcher), "bot profile array instead of an object");
         Console.WriteLine($"PASS local hosting: {assertions} assertions; opt-in host.json, menu visibility, DreamDaemon/bot supervisor starts only when absent, strict profile validation, fast-forward update and 0-warning rebuild before start, shared control script.");
