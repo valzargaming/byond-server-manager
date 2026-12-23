@@ -402,7 +402,8 @@ internal sealed partial class LauncherWindow : Form {
                     LauncherSkin.Show(dialog, this);
                     return Task.CompletedTask;
                 }, null),
-                ("Station server…", SetUpStation, HostGate.AllIdle),
+                ("Station server…", () => SetUpBeside("station", "Station server", "Run the persistent orbital station as a server of its own beside the main world?"), HostGate.AllIdle),
+                ("Outbreak server…", () => SetUpBeside("outbreak", "Outbreak server", "Run Outbreak, the zombie survival mode, as a server of its own beside the main world?"), HostGate.AllIdle),
                 ("Hub names…", () => { ShowHubNames(); return Task.CompletedTask; }, null),
                 ("AI characters…", () => {
                     // Ada and other autopilot runs on this host (AgentRuns, shard_group.py agents): status, logs, stop and restart.
@@ -1178,43 +1179,43 @@ internal sealed partial class LauncherWindow : Form {
         } finally { readingOtherGroups = false; }
     }
 
-    // All regions > More > "Station server…": the persistent station as a server of its own beside the main world.
-    // The host script says what it will do first; it leaves the station stopped and the main world running.
-    private async Task SetUpStation() {
+    // All regions > More > "Station server…" and "Outbreak server…": a server of its own beside the main world, whose
+    // one region has the id in server. The host script says what it will do first; it leaves the new server stopped and
+    // the main world running.
+    private async Task SetUpBeside(string server, string title, string question) {
         if (hostMain?.Control is not { Group: not null } control || groupScriptRunning) return;
-        const string Title = "Station server";
-        ServedGroup? station = null;
+        ServedGroup? added = null;
         groupScriptRunning = true;
         ApplyHostGates();
         try {
-            HostLine("Checking the station server...");
-            var plan = await Task.Run(() => GroupPorts.RunAddStation(control, false));
+            HostLine($"Checking the {server} server...");
+            var plan = await Task.Run(() => GroupPorts.RunAddBeside(control, server, false));
             if (!plan.Ok || plan.Problems.Count > 0) {
-                MessageBox.Show(this, GroupPorts.Describe(plan), Title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(this, GroupPorts.Describe(plan), title, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             if (!plan.Already) {
-                if (MessageBox.Show(this, "Run the persistent orbital station as a server of its own beside the main world?" + Environment.NewLine + Environment.NewLine +
+                if (MessageBox.Show(this, question + Environment.NewLine + Environment.NewLine +
                         GroupPorts.Describe(plan) + Environment.NewLine + "The host service is then restarted, which leaves the worlds running.",
-                        Title, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
-                HostLine("Setting up the station server; making its folder can take a few minutes...");
-                var done = await Task.Run(() => GroupPorts.RunAddStation(control, true));
-                if (!done.Ok || !done.Accepted) { HostLine("The station server was not set up. " + GroupPorts.Describe(done)); return; }
+                        title, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+                HostLine($"Setting up the {server} server; making its folder can take a few minutes...");
+                var done = await Task.Run(() => GroupPorts.RunAddBeside(control, server, true));
+                if (!done.Ok || !done.Accepted) { HostLine($"The {server} server was not set up. " + GroupPorts.Describe(done)); return; }
                 var (exit, _) = await RunGroupScript(control, "restart-host", false);
-                HostLine(exit == 0 ? "The station server is set up. Press Start to build and start it."
-                    : $"The station server is set up, but the host service did not restart (exit {exit}). Use Restart host service, then Start.");
+                HostLine(exit == 0 ? $"The {server} server is set up. Press Start to build and start it."
+                    : $"The {server} server is set up, but the host service did not restart (exit {exit}). Use Restart host service, then Start.");
             }
             ReadGroups();
-            station = servedGroups.FirstOrDefault(served => served.Group.Beside && LocalHosting.GroupRegions(served.Group).Any(region => region.Id == "station"));
+            added = servedGroups.FirstOrDefault(served => served.Group.Beside && LocalHosting.GroupRegions(served.Group).Any(region => region.Id == server));
             if (plan.Already) HostLine(string.Join(" ", plan.Steps));
         } catch (Exception e) when (e is Win32Exception or IOException or InvalidOperationException or UnauthorizedAccessException or JsonException or InvalidDataException) {
-            HostLine("Station server: " + e.Message);
+            HostLine(title + ": " + e.Message);
         } finally {
             groupScriptRunning = false;
             ApplyHostGates();
         }
         // The picker's change shows it.
-        if (station != null) groupPicker.SelectedIndex = servedGroups.ToList().IndexOf(station);
+        if (added != null) groupPicker.SelectedIndex = servedGroups.ToList().IndexOf(added);
     }
 
     // Draws the board from the last status lines and the last update check.

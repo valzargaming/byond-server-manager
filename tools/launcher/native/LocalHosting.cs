@@ -446,7 +446,7 @@ public static class LocalHosting {
     public const string MainWorld = "Main world";
 
     // The groups the host service runs: host.json's own, then each group config its "also_serve" names (the
-    // persistent station, shard_group.py add-station). They use the same checkout, scripts and host service.
+    // persistent station and Outbreak, shard_group.py add-station / add-outbreak). They use the same checkout, scripts and host service.
     // Problems: one line for each that cannot be read, which never holds the main group back.
     public static (IReadOnlyList<ServedGroup> Groups, IReadOnlyList<string> Problems) ServedGroups(HostGroup main) {
         var groups = new List<ServedGroup> { new(MainWorld, main) };
