@@ -586,10 +586,202 @@ static class LocalMeshTests {
         var livePreview = LocalMesh.FormatPlacementPreview(multiControl, liveMetrics, DateTimeOffset.UtcNow, livePlayers);
         Require(livePreview.Any(l => l.StartsWith("mainland: benefits (box1 -> box2)") && l.Contains("operator approval required")),
             "multi-host live placement preview proposes move with operator approval: " + string.Join(" | ", livePreview));
+        var offlineFetched = await LocalMesh.FetchHostMetricsAsync(multiControl, client: null);
+        Require(offlineFetched.Count == 2 && offlineFetched.All(h => !h.Online && h.FreeCores == null),
+            "FetchHostMetricsAsync with null client returns offline stubs");
+        var fetchedClient = new MeshControlClient(new InlineMeshClient((op, fields) => {
+            Require(op == "bsm.metrics", "FetchHostMetricsAsync queries bsm.metrics");
+            var peer = fields?["peer"]?.GetValue<string>();
+            if (peer == null) {
+                return new MeshReply(true, null, new JsonObject {
+                    ["ok"] = true, ["host_id"] = "", ["peer_id"] = "peer-box1", ["online"] = true,
+                    ["is_primary"] = false, ["has_relay"] = false,
+                    ["free_cores"] = 1.5, ["free_memory_mb"] = 1024, ["free_disk_mb"] = 4096,
+                    ["used_ports"] = new JsonArray(1714),
+                }, []);
+            }
+            return new MeshReply(true, null, new JsonObject {
+                ["ok"] = true, ["host_id"] = "spoofed-id", ["peer_id"] = peer, ["online"] = true,
+                ["is_primary"] = true, ["has_relay"] = true,
+                ["free_cores"] = 8.0, ["free_memory_mb"] = 8192, ["free_disk_mb"] = 51200,
+                ["used_ports"] = new JsonArray(1720),
+            }, []);
+        }));
+        var fetched = await LocalMesh.FetchHostMetricsAsync(multiControl, fetchedClient);
+        var fetchedBox1 = fetched.Single(h => h.HostId == "box1");
+        var fetchedBox2 = fetched.Single(h => h.HostId == "box2");
+        Require(fetchedBox1 is { Online: true, IsPrimary: true, HasRelay: true, FreeCores: 1.5 }
+            && fetchedBox2 is { Online: true, IsPrimary: false, HasRelay: false, FreeCores: 8.0 },
+            "FetchHostMetricsAsync uses topology host ids and relay/primary roles");
+        var fetchedPreview = LocalMesh.FormatPlacementPreview(multiControl, fetched, DateTimeOffset.UtcNow, livePlayers);
+        Require(fetchedPreview.Any(l => l.StartsWith("mainland: benefits (box1 -> box2)") && l.Contains("operator approval required")),
+            "FetchHostMetricsAsync feeds FormatPlacementPreview: " + string.Join(" | ", fetchedPreview));
+        var failingClient = new MeshControlClient(new InlineMeshClient((_, _) => throw new IOException("node offline")));
+        var fallbackAfterError = await LocalMesh.FetchHostMetricsAsync(multiControl, failingClient);
+        Require(fallbackAfterError.Count == 2 && fallbackAfterError.All(h => !h.Online && h.FreeCores == null),
+            "FetchHostMetricsAsync catches IO errors and falls back to offline stubs");
         var missingClient = LocalMesh.ControlClient(Path.Combine(dir, "missing-ipc"));
         Require(missingClient.Client == null && missingClient.Problem != null, "ControlClient missing ipc.json");
 
-        Console.WriteLine($"PASS local mesh: {assertions} assertions; host.json mesh, PHP choice, serve argv, loopback status/doctor/shutdown, --mesh-serve, portable PHP fallback, --mesh CLI, tab helpers.");
+        // ---- MeshWanPanelBridge ----
+        var bridgeOps = new List<(string Op, JsonObject? Fields)>();
+        var bridgeClient = new MeshControlClient(new InlineMeshClient((op, fields) => {
+            bridgeOps.Add((op, fields));
+            return op switch {
+                "bsm.panel.snapshot" => new MeshReply(true, null, new JsonObject {
+                    ["ok"] = true,
+                    ["schema"] = "bsm.panel.v1",
+                    ["host_id"] = "box1",
+                    ["peer_id"] = "peer-box1",
+                    ["wan_ready"] = true,
+                    ["tunnels_active"] = 2,
+                    ["provenance"] = "measured",
+                    ["regions"] = new JsonArray(new JsonObject {
+                        ["id"] = "ocean", ["name"] = "Ocean", ["run"] = "running",
+                        ["players"] = 3, ["mainland"] = false, ["problems_count"] = 0,
+                    }),
+                    ["host_metrics"] = new JsonObject {
+                        ["host_id"] = "box1", ["peer_id"] = "peer-box1", ["online"] = true,
+                        ["free_cores"] = 4, ["free_memory_mb"] = 4096, ["free_disk_mb"] = 20000,
+                        ["used_ports"] = new JsonArray(1720),
+                    },
+                }, []),
+                "bsm.panel.action" => new MeshReply(true, null, new JsonObject {
+                    ["ok"] = true, ["action"] = fields?["action"]?.GetValue<string>(),
+                    ["region_id"] = fields?["region_id"]?.GetValue<string>(),
+                    ["queued"] = true, ["request_id"] = "pnl-1234",
+                }, []),
+                "bsm.pair.begin" => new MeshReply(true, null, new JsonObject {
+                    ["ok"] = true, ["pairing_token"] = "wan-tok-1234",
+                    ["expires_unix"] = 1798000300L, ["scopes"] = new JsonArray("observe", "lifecycle"),
+                }, []),
+                _ => new MeshReply(false, "unexpected op", new JsonObject(), []),
+            };
+        }));
+        var bridge = new MeshWanPanelBridge(bridgeClient);
+        Require(!MeshWanPanelBridge.RequiresCustomCa, "MeshWanPanelBridge requires no custom CA cert");
+        Require(MeshWanPanelBridge.FormatSummary(true) == "WAN operator panel: ready (no custom CA required)", "WAN panel ready summary");
+        Require(MeshWanPanelBridge.FormatSummary(false) == "WAN operator panel: offline (no custom CA required)", "WAN panel offline summary");
+
+        var cards = new[] {
+            new RegionCard("ocean", "Ocean", false, RegionRun.Running, "Running", 3, RegionBuild.Current, "Current", null, "", null),
+            new RegionCard("../bad", "Bad", false, RegionRun.Stopped, "Stopped", 0, RegionBuild.Current, "Current", null, "", null),
+        };
+        var projected = MeshWanPanelBridge.ProjectRegions(cards);
+        Require(projected.Count == 1 && projected[0] is { Id: "ocean", Run: "running", Players: 3 }, "ProjectRegions filters invalid ids");
+        var published = await bridge.PublishSnapshotAsync(cards);
+        Require(published.Ok && published.Value is { WanReady: true, TunnelsActive: 2 } && bridgeOps[^1].Fields?["regions"] is JsonArray, "PublishSnapshotAsync sends regions");
+        var bridgeStatus = await bridge.ReadStatusAsync();
+        Require(bridgeStatus is { Ready: true, TunnelsActive: 2, RegionCount: 1, RequiresCustomCa: false }
+            && bridgeStatus.Summary == "WAN operator panel: ready (no custom CA required)", "ReadStatusAsync returns ready status");
+        var actionRes = await bridge.InvokeActionAsync("ocean", "restart");
+        Require(actionRes.Ok && actionRes.Value is { Action: "restart", RegionId: "ocean", Queued: true, RequestId: "pnl-1234" }, "InvokeActionAsync queues allowlisted action");
+        var badActionThrew = false;
+        try { await bridge.InvokeActionAsync("ocean", "kill"); } catch (ArgumentException) { badActionThrew = true; }
+        Require(badActionThrew, "InvokeActionAsync rejects non-allowlisted kill");
+        var invite = await bridge.CreatePairingInviteAsync();
+        Require(invite.Ok && invite.Value is { Token: "wan-tok-1234" }
+            && invite.Value.Scopes.SequenceEqual([MeshScopes.Observe, MeshScopes.Lifecycle]), "CreatePairingInviteAsync uses observe+lifecycle defaults");
+        var offlineBridge = new MeshWanPanelBridge(new MeshControlClient(new InlineMeshClient((_, _) => throw new IOException("node down"))));
+        var offlineStatus = await offlineBridge.ReadStatusAsync();
+        Require(offlineStatus is { Ready: false, TunnelsActive: 0, RequiresCustomCa: false }
+            && offlineStatus.Summary == "WAN operator panel: offline (no custom CA required)", "ReadStatusAsync falls back offline on IO error");
+
+        // ---- Sidecar delegation hooks: LocalTranslator, ViewRenderer, RenderService ----
+        Require(await LocalTranslator.TryTranslateViaMeshAsync("hello", "en", "es", meshTranslator: null) == null,
+            "null meshTranslator returns null for local fallback");
+        var meshTxClient = new MeshControlClient(new InlineMeshClient((op, fields) => {
+            var targetOp = fields?["target_op"]?.GetValue<string>();
+            if (op == "bsm.delegate" && targetOp == "ai.translate")
+                return new MeshReply(true, null, new JsonObject { ["ok"] = true, ["text"] = "hola" }, []);
+            return new MeshReply(false, "no capable peer", new JsonObject { ["ok"] = false, ["no_capable_peer"] = true }, []);
+        }));
+        var txDelegate = LocalTranslator.CreateMeshTranslator(meshTxClient);
+        Require(await LocalTranslator.TryTranslateViaMeshAsync("hello", "en", "es", txDelegate) == "hola",
+            "TryTranslateViaMeshAsync returns delegated translation");
+        Require(await LocalTranslator.TryTranslateViaMeshAsync("hello", "en", "es", (_, _, _, _) => throw new IOException("down")) == null,
+            "TryTranslateViaMeshAsync falls back on error");
+        Require(await LocalTranslator.TryTranslateViaMeshAsync("hello", "en", "es", async (_, _, _, _) => {
+            await Task.Delay(500);
+            return "too-late";
+        }, timeout: TimeSpan.FromMilliseconds(50)) == null,
+            "TryTranslateViaMeshAsync falls back on timeout");
+
+        byte[] goodPng = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 4, 5, 6];
+        byte[] localPng = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 7, 8, 9];
+        var validDump = System.Text.Encoding.UTF8.GetBytes("""{"region":[1,1,1,1,2],"icon_size":32,"appearances":[],"icons":[],"cells":[]}""");
+        var renderToolsLauncher = Path.Combine(dir, "render-tools");
+        var devtoolsDir = Path.Combine(renderToolsLauncher, Civ13.Launcher.ViewRender.ViewRenderer.DevtoolsFolder, "c0ffee");
+        Directory.CreateDirectory(Path.Combine(devtoolsDir, "src"));
+        File.WriteAllText(Path.Combine(devtoolsDir, "package.json"), "{}");
+        File.WriteAllText(Path.Combine(devtoolsDir, "src", "cli.js"), "console.log(1)");
+        var devtoolsHash = Civ13.Launcher.ViewRender.ViewRenderer.TreeHash(devtoolsDir);
+        var localNodeCalls = 0;
+        Task<(int, string)> LocalDraw(string _, IReadOnlyList<string> args, string __, TimeSpan ___, CancellationToken ____) {
+            localNodeCalls++;
+            File.WriteAllBytes(args[args.ToList().IndexOf("--out") + 1], localPng);
+            return Task.FromResult((0, ""));
+        }
+        var remoteRenderClient = new MeshControlClient(new InlinePayloadMeshClient((op, fields, payload) => {
+            Require(op == "bsm.delegate" && fields?["target_op"]?.GetValue<string>() == "render.view"
+                && payload != null && payload.SequenceEqual(validDump), "CreateMeshRenderDelegate sends dump bytes over render.view");
+            return new MeshReply(true, null, new JsonObject { ["ok"] = true }, goodPng);
+        }));
+        var meshRenderer = new Civ13.Launcher.ViewRender.ViewRenderer(
+            renderToolsLauncher, game, () => "/fake/node", (_, _) => throw new IOException("no dl"),
+            LocalDraw, "c0ffee", devtoolsHash,
+            meshRender: Civ13.Launcher.ViewRender.ViewRenderer.CreateMeshRenderDelegate(remoteRenderClient));
+        var remoteRes = await meshRenderer.Render(validDump, CancellationToken.None);
+        Require(remoteRes.Status == 200 && remoteRes.Png!.SequenceEqual(goodPng) && localNodeCalls == 0,
+            "ViewRenderer uses valid remote PNG without calling local node");
+
+        var badMagicRenderer = new Civ13.Launcher.ViewRender.ViewRenderer(
+            renderToolsLauncher, game, () => "/fake/node", (_, _) => throw new IOException("no dl"),
+            LocalDraw, "c0ffee", devtoolsHash,
+            meshRender: (_, _) => Task.FromResult<Civ13.Launcher.ViewRender.RenderResult?>(
+                new Civ13.Launcher.ViewRender.RenderResult(200, System.Text.Encoding.ASCII.GetBytes("bad-bytes"), null)));
+        var fbBadMagic = await badMagicRenderer.Render(validDump, CancellationToken.None);
+        Require(fbBadMagic.Status == 200 && fbBadMagic.Png!.SequenceEqual(localPng) && localNodeCalls == 1,
+            "ViewRenderer rejects bad remote PNG signature and falls back locally");
+
+        var errorRenderer = new Civ13.Launcher.ViewRender.ViewRenderer(
+            renderToolsLauncher, game, () => "/fake/node", (_, _) => throw new IOException("no dl"),
+            LocalDraw, "c0ffee", devtoolsHash,
+            meshRender: (_, _) => throw new IOException("remote render offline"));
+        var fbErr = await errorRenderer.Render(validDump, CancellationToken.None);
+        Require(fbErr.Status == 200 && fbErr.Png!.SequenceEqual(localPng) && localNodeCalls == 2,
+            "ViewRenderer falls back locally when remote render fails");
+
+        var svcGroupRoot = Path.Combine(dir, "svc-group");
+        Directory.CreateDirectory(svcGroupRoot);
+        var plainRenderer = new Civ13.Launcher.ViewRender.ViewRenderer(
+            renderToolsLauncher, game, () => "/fake/node", (_, _) => throw new IOException("no dl"),
+            LocalDraw, "c0ffee", devtoolsHash);
+        using (var svc = new Civ13.Launcher.ViewRender.RenderService(
+            svcGroupRoot, plainRenderer, () => true,
+            meshRender: (_, _) => Task.FromResult<Civ13.Launcher.ViewRender.RenderResult?>(
+                new Civ13.Launcher.ViewRender.RenderResult(200, goodPng, null)))) {
+            svc.Start();
+            using var httpClient = new TcpClient();
+            await httpClient.ConnectAsync("127.0.0.1", svc.Port);
+            var httpStream = httpClient.GetStream();
+            var head = System.Text.Encoding.ASCII.GetBytes(
+                $"POST /render HTTP/1.1\r\nHost: 127.0.0.1:{svc.Port}\r\nAuthorization: Bearer {svc.Token}\r\nContent-Length: {validDump.Length}\r\n\r\n");
+            await httpStream.WriteAsync(head);
+            await httpStream.WriteAsync(validDump);
+            using var respMs = new MemoryStream();
+            await httpStream.CopyToAsync(respMs);
+            var respBytes = respMs.ToArray();
+            var sep = respBytes.AsSpan().IndexOf("\r\n\r\n"u8);
+            var respHead = System.Text.Encoding.ASCII.GetString(respBytes, 0, sep);
+            var respBody = respBytes[(sep + 4)..];
+            Require(respHead.StartsWith("HTTP/1.1 200 OK", StringComparison.Ordinal)
+                && respBody.SequenceEqual(goodPng) && localNodeCalls == 2,
+                "RenderService serves remote meshRender PNG without hitting local node");
+            svc.Stop();
+        }
+
+        Console.WriteLine($"PASS local mesh: {assertions} assertions; host.json mesh, PHP choice, serve argv, loopback status/doctor/shutdown, --mesh-serve, portable PHP fallback, --mesh CLI, tab helpers, WAN panel bridge, sidecar delegation.");
         return assertions;
     }
 
@@ -601,5 +793,10 @@ static class LocalMeshTests {
     private sealed class InlineMeshClient(Func<string, JsonObject?, MeshReply> handler) : IMeshClient {
         public Task<MeshReply> Request(string op, JsonObject? fields = null, byte[]? payload = null, CancellationToken ct = default) =>
             Task.FromResult(handler(op, fields));
+    }
+
+    private sealed class InlinePayloadMeshClient(Func<string, JsonObject?, byte[]?, MeshReply> handler) : IMeshClient {
+        public Task<MeshReply> Request(string op, JsonObject? fields = null, byte[]? payload = null, CancellationToken ct = default) =>
+            Task.FromResult(handler(op, fields, payload));
     }
 }

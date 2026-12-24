@@ -601,6 +601,15 @@ Console.WriteLine($"Mesh client tests passed ({assertions} assertions).");
     var pairA = empty with { SharedFileGroup = "shared-prefs" };
     var pairB = empty with { RegionId = "desert", SharedFileGroup = "shared-prefs", RequiredPorts = [1740] };
     LCheck(RegionPlacement.Evaluate(pairA, hosts, [pairA, pairB], now).Verdict == PlacementVerdict.DoesNotBenefit, "shared-file group => stay");
+    var pairAStorageOnly = pairA with { StorageBackedSharedGroup = true };
+    LCheck(RegionPlacement.Evaluate(pairAStorageOnly, hosts, [pairAStorageOnly, pairB], now) is { Verdict: PlacementVerdict.DoesNotBenefit, OperatorApprovalRequired: true },
+        "shared-file group with only one storage-backed peer => stay");
+    var pairBStorage = pairB with { StorageBackedSharedGroup = true };
+    LCheck(RegionPlacement.Evaluate(pairAStorageOnly, hosts, [pairAStorageOnly, pairBStorage], now) is { Verdict: PlacementVerdict.Benefits, ToHostId: "box2", OperatorApprovalRequired: true },
+        "shared-file group with both storage-backed peers => eligible with operator approval");
+    var pairCUnbacked = empty with { RegionId = "tundra", SharedFileGroup = "shared-prefs", RequiredPorts = [1741], StorageBackedSharedGroup = false };
+    LCheck(RegionPlacement.Evaluate(pairAStorageOnly, hosts, [pairAStorageOnly, pairBStorage, pairCUnbacked], now) is { Verdict: PlacementVerdict.DoesNotBenefit, OperatorApprovalRequired: true },
+        "shared-file group with third non-storage-backed peer on same host => stay");
     var strict = new PlacementPolicy(MinScoreImprovement: 0.99);
     LCheck(RegionPlacement.Evaluate(empty, hosts, [empty], now, strict).Verdict == PlacementVerdict.DoesNotBenefit, "hysteresis blocks small delta");
     var tied = empty with { RequiredPorts = [1799] };
@@ -938,6 +947,53 @@ Console.WriteLine($"Mesh client tests passed ({assertions} assertions).");
                     ["local_port"] = 1720, ["remote_port"] = 1720, ["active"] = true,
                 }),
             }, []),
+            "bsm.metrics" => fields?["peer"]?.GetValue<string>() == "peer-box2"
+                ? new MeshReply(true, null, new JsonObject {
+                    ["ok"] = true, ["host_id"] = "box2", ["peer_id"] = "peer-box2", ["online"] = true,
+                    ["is_primary"] = false, ["has_relay"] = false,
+                    ["free_cores"] = 8, ["logical_cores"] = 16,
+                    ["free_memory_mb"] = 8192.5, ["total_memory_mb"] = 16384, ["free_disk_mb"] = 60000,
+                    ["used_ports"] = new JsonArray(1720),
+                }, [])
+                : new MeshReply(true, null, new JsonObject {
+                    ["ok"] = true, ["host_id"] = "box1", ["peer_id"] = "peer-box1", ["online"] = true,
+                    ["is_primary"] = true, ["has_relay"] = true,
+                    ["free_cores"] = 1.5, ["logical_cores"] = 4,
+                    ["free_memory_mb"] = 1024, ["total_memory_mb"] = 8192, ["free_disk_mb"] = 8192,
+                    ["used_ports"] = new JsonArray(1714),
+                }, []),
+            "bsm.panel.snapshot" => new MeshReply(true, null, new JsonObject {
+                ["ok"] = true, ["schema"] = "bsm.panel.v1", ["host_id"] = fields?["peer"]?.GetValue<string>() == "peer-box2" ? "box2" : "box1",
+                ["peer_id"] = fields?["peer"]?.GetValue<string>() == "peer-box2" ? "peer-box2" : "peer-box1",
+                ["wan_ready"] = true, ["tunnels_active"] = 2, ["provenance"] = "measured",
+                ["regions"] = new JsonArray(new JsonObject {
+                    ["id"] = "ocean", ["name"] = "Ocean", ["run"] = "awake", ["players"] = 3,
+                    ["mainland"] = false, ["build"] = "current", ["problems_count"] = 1,
+                }),
+                ["host_metrics"] = new JsonObject {
+                    ["host_id"] = "box1", ["peer_id"] = "peer-box1", ["online"] = true,
+                    ["free_cores"] = 1.5, ["free_memory_mb"] = 1024, ["free_disk_mb"] = 8192,
+                    ["used_ports"] = new JsonArray(1714),
+                },
+            }, []),
+            "bsm.panel.action" => new MeshReply(true, null, new JsonObject {
+                ["ok"] = true, ["action"] = fields?["action"]?.GetValue<string>(),
+                ["region_id"] = fields?["region_id"]?.GetValue<string>(),
+                ["queued"] = true, ["request_id"] = "pnl-abc123",
+            }, []),
+            "bsm.storage.sync" => fields?["scope"]?.GetValue<string>() == "savestream" && fields?["direction"]?.GetValue<string>() == "push" && fields?["required_marker"] == null
+                ? new MeshReply(false, null, new JsonObject {
+                    ["ok"] = false, ["scope"] = "savestream", ["direction"] = "push", ["ready"] = false,
+                    ["files_count"] = 0, ["total_bytes"] = 0, ["bytes_transferred"] = 0, ["deduped_bytes"] = 0,
+                    ["missing_marker"] = "save_complete.txt", ["provenance"] = "measured",
+                }, [])
+                : new MeshReply(true, null, new JsonObject {
+                    ["ok"] = true, ["scope"] = fields?["scope"]?.GetValue<string>(),
+                    ["direction"] = fields?["direction"]?.GetValue<string>(),
+                    ["ready"] = true, ["checkpoint_id"] = "chk-0123456789abcdef",
+                    ["files_count"] = 3, ["total_bytes"] = 4096L, ["bytes_transferred"] = 2048L,
+                    ["deduped_bytes"] = 2048L, ["provenance"] = "measured",
+                }, []),
             _ => new MeshReply(false, "nope", new JsonObject(), []),
         };
     });
@@ -945,6 +1001,26 @@ Console.WriteLine($"Mesh client tests passed ({assertions} assertions).");
     CCheck((await ctrl.Hello()).Ok && (await ctrl.Doctor()).Ok, "hello and doctor");
     var peers = await ctrl.Peers();
     CCheck(peers.Ok && peers.Value!.Count == 1 && peers.Value[0] is { PeerId: "peer-box2", Connected: true }, "peers parsed");
+    var localMetrics = await ctrl.Metrics();
+    CCheck(localMetrics.Ok && lastOp == "bsm.metrics" && lastFields == null
+        && localMetrics.Value is { HostId: "box1", Online: true, IsPrimary: true, HasRelay: true, FreeCores: 1.5, FreeMemoryMb: 1024, FreeDiskMb: 8192 }
+        && localMetrics.Value.UsedPorts.SetEquals([1714]), "local bsm.metrics parsed");
+    var peerMetrics = await ctrl.Metrics("peer-box2");
+    CCheck(peerMetrics.Ok && lastOp == "bsm.metrics" && lastFields?["peer"]?.GetValue<string>() == "peer-box2"
+        && peerMetrics.Value is { HostId: "box2", Online: true, IsPrimary: false, HasRelay: false, FreeCores: 8.0, FreeMemoryMb: 8192.5, FreeDiskMb: 60000 }
+        && peerMetrics.Value.UsedPorts.SetEquals([1720]), "peer bsm.metrics parsed");
+    var noFreeCores = MeshControlClient.ParseHostMetrics(new JsonObject {
+        ["host_id"] = "", ["peer_id"] = "peer-box3", ["online"] = true,
+        ["free_cores"] = null, ["logical_cores"] = 12,
+        ["free_memory_mb"] = 4096, ["free_disk_mb"] = 20000,
+    }, fallbackHostId: "box3");
+    CCheck(noFreeCores is { HostId: "box3", Online: true, FreeCores: null, FreeMemoryMb: 4096, FreeDiskMb: 20000 },
+        "ParseHostMetrics uses fallbackHostId and keeps free_cores null instead of copying logical_cores");
+    var badMetrics = MeshControlClient.ParseHostMetrics(new JsonObject {
+        ["peer_id"] = "peer-bad", ["free_cores"] = -1, ["free_memory_mb"] = double.NaN, ["used_ports"] = new JsonArray(0, 70000, 1730, "bad"),
+    });
+    CCheck(badMetrics is { HostId: "peer-bad", Online: false, FreeCores: null, FreeMemoryMb: null, FreeDiskMb: null }
+        && badMetrics.UsedPorts.SetEquals([1730]), "ParseHostMetrics fails closed on omitted online and sanitizes invalid values");
     var offer = await ctrl.PairBegin([MeshScopes.Observe], 300);
     CCheck(offer.Ok && offer.Value!.Token == "tok-abc123" && lastOp == "bsm.pair.begin", "pair-begin parsed");
     CCheck((await ctrl.PairAccept("tok-abc123", "10.0.0.2:7777", [MeshScopes.Observe])).Ok
@@ -990,6 +1066,7 @@ Console.WriteLine($"Mesh client tests passed ({assertions} assertions).");
     ]);
     CCheck(synced.Ok && synced.Value!.Count == 1 && synced.Value[0].Active && lastFields?["action"]?.GetValue<string>() == "sync", "tunnels sync ok (including relay_control)");
     CCheck((await ctrl.Tunnels()).Ok, "tunnels list ok");
+    await CThrowsAsync<ArgumentException>(() => ctrl.Metrics("../bad"), "invalid peer id rejected in Metrics");
     await CThrowsAsync<ArgumentException>(() => ctrl.PairBegin(["admin"]), "bad scope rejected in PairBegin");
     await CThrowsAsync<ArgumentOutOfRangeException>(() => ctrl.PairBegin([MeshScopes.Observe], 5), "short TTL rejected");
     await CThrowsAsync<ArgumentException>(() => ctrl.PairAccept("bad token", null, [MeshScopes.Observe]), "whitespace token rejected");
@@ -1002,7 +1079,160 @@ Console.WriteLine($"Mesh client tests passed ({assertions} assertions).");
     await CThrowsAsync<ArgumentException>(() => ctrl.SyncTunnels([new MeshTunnelSpec("game", "a", "b", "peer-1", 80, 80)]), "privileged tunnel port rejected");
     var errorClient = new MeshControlClient(new FakeMeshClient((_, _) => new MeshReply(false, "boom", new JsonObject(), [])));
     CCheck((await errorClient.Peers()) is { Ok: false, Error: "boom" }, "error reply propagated");
+    CCheck((await errorClient.Metrics()) is { Ok: false, Error: "boom" }, "metrics error reply propagated");
+
+    // PanelSnapshot, PanelAction, and StorageSync
+    var localSnap = await ctrl.PanelSnapshot();
+    CCheck(localSnap.Ok && lastOp == "bsm.panel.snapshot"
+        && localSnap.Value is { Schema: "bsm.panel.v1", HostId: "box1", WanReady: true, TunnelsActive: 2, Provenance: "measured" }
+        && localSnap.Value.Regions.Count == 1 && localSnap.Value.Regions[0] is { Id: "ocean", Run: "awake", Players: 3, ProblemsCount: 1 }
+        && localSnap.Value.HostMetrics is { FreeCores: 1.5 }, "local bsm.panel.snapshot parsed");
+    var peerSnap = await ctrl.PanelSnapshot("peer-box2");
+    CCheck(peerSnap.Ok && lastFields?["peer"]?.GetValue<string>() == "peer-box2" && peerSnap.Value?.HostId == "box2", "peer bsm.panel.snapshot parsed");
+    await CThrowsAsync<ArgumentException>(() => ctrl.PanelSnapshot("../bad"), "invalid peer id rejected in PanelSnapshot");
+
+    foreach (var allowedAction in new[] { "start", "stop", "restart", "wake" }) {
+        var actRes = await ctrl.PanelAction("ocean", allowedAction, "peer-box2");
+        CCheck(actRes.Ok && lastOp == "bsm.panel.action"
+            && actRes.Value is { RegionId: "ocean", Queued: true, RequestId: "pnl-abc123" }
+            && actRes.Value.Action == allowedAction, "panel action allowed: " + allowedAction);
+    }
+    await CThrowsAsync<ArgumentException>(() => ctrl.PanelAction("ocean", "kill"), "panel action rejects kill");
+    await CThrowsAsync<ArgumentException>(() => ctrl.PanelAction("ocean", "update"), "panel action rejects update");
+    await CThrowsAsync<ArgumentException>(() => ctrl.PanelAction("../ocean", "start"), "panel action rejects traversal region id");
+    await CThrowsAsync<ArgumentException>(() => ctrl.PanelAction("bad..id", "start"), "panel action rejects .. region id");
+    await CThrowsAsync<ArgumentException>(() => ctrl.PanelAction("ocean", "start", "../bad"), "panel action rejects invalid peer id");
+
+    var syncReady = await ctrl.StorageSync("savestream", "plan", requiredMarker: "save_complete.txt", targetPeer: "peer-box2", relPath: "slot1", checkpointId: "chk-1");
+    CCheck(syncReady.Ok && lastOp == "bsm.storage.sync"
+        && syncReady.Value is { Scope: "savestream", Direction: "plan", Ready: true, CheckpointId: "chk-0123456789abcdef", FilesCount: 3, TotalBytes: 4096, BytesTransferred: 2048, DedupedBytes: 2048, Provenance: "measured" },
+        "storage sync ready reply parsed");
+    var syncGated = await ctrl.StorageSync("savestream", "push");
+    CCheck(!syncGated.Ok && syncGated.Value is { Ready: false, MissingMarker: "save_complete.txt" },
+        "storage sync missing_marker propagated with structured result");
+    await CThrowsAsync<ArgumentException>(() => ctrl.StorageSync("secrets", "plan"), "storage sync rejects unknown scope");
+    await CThrowsAsync<ArgumentException>(() => ctrl.StorageSync("records", "delete"), "storage sync rejects unknown direction");
+    await CThrowsAsync<ArgumentException>(() => ctrl.StorageSync("records", "plan", relPath: "../escape"), "storage sync rejects traversal relPath");
+    await CThrowsAsync<ArgumentException>(() => ctrl.StorageSync("records", "plan", relPath: "/etc/passwd"), "storage sync rejects absolute relPath");
+    await CThrowsAsync<ArgumentException>(() => ctrl.StorageSync("records", "plan", relPath: "C:/windows"), "storage sync rejects drive letter relPath");
+    await CThrowsAsync<ArgumentException>(() => ctrl.StorageSync("records", "plan", relPath: "a\\b"), "storage sync rejects backslash relPath");
+    await CThrowsAsync<ArgumentException>(() => ctrl.StorageSync("records", "plan", requiredMarker: "../evil"), "storage sync rejects invalid marker");
+    await CThrowsAsync<ArgumentException>(() => ctrl.StorageSync("records", "plan", targetPeer: "../bad"), "storage sync rejects invalid targetPeer");
+    await CThrowsAsync<ArgumentException>(() => ctrl.StorageSync("records", "plan", checkpointId: "../bad"), "storage sync rejects invalid checkpointId");
+
+    // End-to-end RegionPlacement.Plan from parsed bsm.metrics payloads.
+    var planNow = DateTimeOffset.Parse("2026-06-01T12:00:00Z");
+    var parsedHosts = new[] { localMetrics.Value!, peerMetrics.Value!, noFreeCores };
+    var parsedDemands = new[] {
+        new RegionDemand("alpha", "box1", Players: 0, 1, 512, 1024, [1799]),
+        new RegionDemand("beta", "box1", Players: 2, 1, 512, 1024, [1798]),
+        new RegionDemand("gamma", "box3", Players: 0, 1, 512, 1024, [1797]),
+    };
+    var parsedPlan = RegionPlacement.Plan(parsedDemands, parsedHosts, planNow);
+    CCheck(parsedPlan.Count == 3
+        && parsedPlan[0] is { RegionId: "alpha", Verdict: PlacementVerdict.Benefits, ToHostId: "box2", OperatorApprovalRequired: true }
+        && parsedPlan[1] is { RegionId: "beta", Verdict: PlacementVerdict.DoesNotBenefit, ToHostId: null, OperatorApprovalRequired: true }
+        && parsedPlan[2] is { RegionId: "gamma", Verdict: PlacementVerdict.Unknown, ToHostId: null, OperatorApprovalRequired: true },
+        "RegionPlacement.Plan produces Benefits/DoesNotBenefit/Unknown from parsed bsm.metrics payloads");
     Console.WriteLine($"Mesh config and control client tests passed ({cfgAssertions} assertions).");
+}
+
+// ---- Delegation helpers (DelegateOp, TranslateViaMesh, RenderViewViaMesh, DelegateBuild) ----
+{
+    var delAssertions = 0;
+    void DCheck(bool cond, string name) { delAssertions++; if (!cond) throw new Exception("Delegation failed: " + name); }
+    async Task DThrowsAsync<T>(Func<Task> action, string name) where T : Exception {
+        try { await action(); } catch (T) { delAssertions++; return; }
+        throw new Exception("Delegation failed (no " + typeof(T).Name + "): " + name);
+    }
+
+    byte[] pngBytes = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x11, 0x22, 0x33];
+    byte[] dumpBytes = System.Text.Encoding.UTF8.GetBytes("""{"region":[1,1,2,2,1],"icon_size":32,"appearances":[],"icons":[],"cells":[]}""");
+    var seenCalls = new List<(string Op, JsonObject? Fields, byte[]? Payload)>();
+
+    var delClient = new MeshControlClient(new PayloadFakeMeshClient((op, fields, payload) => {
+        seenCalls.Add((op, fields == null ? null : (JsonObject)fields.DeepClone(), payload));
+        if (op == "bsm.delegate") {
+            var targetOp = fields?["target_op"]?.GetValue<string>();
+            var firstFeature = fields?["required_features"] is JsonArray fa && fa.Count > 0 ? fa[0]?.GetValue<string>() : null;
+            if (targetOp == "ai.translate") {
+                return firstFeature == "ai_router"
+                    ? new MeshReply(true, null, new JsonObject { ["ok"] = true, ["text"] = "hola mundo", ["peer_id"] = "peer-ai", ["provenance"] = "simulated" }, [])
+                    : new MeshReply(false, "no capable peer", new JsonObject { ["ok"] = false, ["no_capable_peer"] = true }, []);
+            }
+            if (targetOp == "edge.translate") {
+                return new MeshReply(true, null, new JsonObject { ["ok"] = true, ["text"] = "bonjour", ["peer_id"] = "peer-edge" }, []);
+            }
+            if (targetOp == "render.view") {
+                return new MeshReply(true, null, new JsonObject { ["ok"] = true, ["peer_id"] = "peer-render", ["provenance"] = "measured" }, pngBytes);
+            }
+            return new MeshReply(false, "no capable peer", new JsonObject { ["ok"] = false, ["no_capable_peer"] = true }, []);
+        }
+        if (op == "bsm.build.delegate") {
+            return new MeshReply(true, null, new JsonObject {
+                ["ok"] = true, ["job_id"] = "bld-0123456789abcdef",
+                ["project"] = fields?["project"]?.GetValue<string>(),
+                ["target"] = fields?["target"]?.GetValue<string>(),
+                ["status"] = "completed", ["artifacts_scope"] = "builds", ["provenance"] = "simulated",
+            }, []);
+        }
+        return new MeshReply(false, "unexpected op", new JsonObject(), []);
+    }));
+
+    var directOp = await delClient.DelegateOp("ai.translate", new JsonObject { ["text"] = "hello" }, ["ai_router"], "peer-ai", TimeSpan.FromSeconds(5));
+    DCheck(directOp.Ok && directOp.Value is { Op: "ai.translate", PeerId: "peer-ai", NoCapablePeer: false, Provenance: "simulated" }
+        && seenCalls[^1].Op == "bsm.delegate" && seenCalls[^1].Fields?["target_op"]?.GetValue<string>() == "ai.translate",
+        "DelegateOp happy path over bsm.delegate");
+
+    var translated = await delClient.TranslateViaMesh("hello world", "en", "es");
+    DCheck(translated.Ok && translated.Value == "hola mundo", "TranslateViaMesh prefers ai.translate");
+
+    // Fallback from ai.translate (no capable peer) to edge.translate.
+    var fallbackTranslate = new MeshControlClient(new PayloadFakeMeshClient((op, fields, _) => {
+        var targetOp = fields?["target_op"]?.GetValue<string>();
+        return targetOp == "edge.translate"
+            ? new MeshReply(true, null, new JsonObject { ["ok"] = true, ["text"] = "fallback-ok" }, [])
+            : new MeshReply(false, "no capable peer", new JsonObject { ["ok"] = false, ["no_capable_peer"] = true }, []);
+    }));
+    var fbRes = await fallbackTranslate.TranslateViaMesh("hello", "auto", "fr");
+    DCheck(fbRes.Ok && fbRes.Value == "fallback-ok", "TranslateViaMesh falls back from ai.translate to edge.translate");
+
+    // RenderViewViaMesh sends dump bytes and checks PNG magic signature.
+    var rendered = await delClient.RenderViewViaMesh(dumpBytes);
+    DCheck(rendered.Ok && rendered.Value!.SequenceEqual(pngBytes)
+        && seenCalls[^1].Payload != null && seenCalls[^1].Payload!.SequenceEqual(dumpBytes)
+        && seenCalls[^1].Fields?["required_features"]?.AsArray().Select(n => n?.GetValue<string>()).SequenceEqual(["node22_devtools"]) == true,
+        "RenderViewViaMesh sends dump payload, requires node22_devtools, and verifies PNG signature");
+
+    var badPngClient = new MeshControlClient(new PayloadFakeMeshClient((_, _, _) =>
+        new MeshReply(true, null, new JsonObject { ["ok"] = true }, System.Text.Encoding.ASCII.GetBytes("NOT-A-PNG-IMAGE"))));
+    var badPngRes = await badPngClient.RenderViewViaMesh(dumpBytes);
+    DCheck(!badPngRes.Ok && (badPngRes.Error?.Contains("PNG", StringComparison.OrdinalIgnoreCase) ?? false),
+        "RenderViewViaMesh rejects non-PNG bytes");
+
+    var buildRes = await delClient.DelegateBuild("civ13", "release-win", "peer-build");
+    DCheck(buildRes.Ok && buildRes.Value is { JobId: "bld-0123456789abcdef", Project: "civ13", Target: "release-win", Status: "completed", ArtifactsScope: "builds", Provenance: "simulated" },
+        "DelegateBuild happy path");
+
+    var badScopeBuild = new MeshControlClient(new PayloadFakeMeshClient((_, _, _) =>
+        new MeshReply(true, null, new JsonObject { ["ok"] = true, ["job_id"] = "bld-1", ["status"] = "queued", ["artifacts_scope"] = "records" }, [])));
+    DCheck(!(await badScopeBuild.DelegateBuild("civ13", "nightly")).Ok, "DelegateBuild rejects unexpected artifacts_scope");
+
+    // Input validation / fail-closed checks.
+    await DThrowsAsync<ArgumentException>(() => delClient.DelegateOp("shell.exec", new JsonObject()), "DelegateOp rejects non-allowlisted op");
+    await DThrowsAsync<ArgumentException>(() => delClient.DelegateOp("ai.translate", new JsonObject { ["command"] = "whoami" }), "DelegateOp rejects forbidden arg key");
+    await DThrowsAsync<ArgumentException>(() => delClient.DelegateOp("ai.translate", new JsonObject(), ["../bad"]), "DelegateOp rejects traversal feature");
+    await DThrowsAsync<ArgumentException>(() => delClient.DelegateOp("ai.translate", new JsonObject(), peerId: "../bad"), "DelegateOp rejects bad peer id");
+    await DThrowsAsync<ArgumentException>(() => delClient.TranslateViaMesh("", "en", "es"), "TranslateViaMesh rejects empty text");
+    await DThrowsAsync<ArgumentException>(() => delClient.TranslateViaMesh(new string('x', MeshControlClient.MaxTranslateTextChars + 1), "en", "es"), "TranslateViaMesh rejects oversized text");
+    await DThrowsAsync<ArgumentException>(() => delClient.TranslateViaMesh("hi", "en;rm", "es"), "TranslateViaMesh rejects invalid source lang");
+    await DThrowsAsync<ArgumentException>(() => delClient.TranslateViaMesh("hi", "en", "../es"), "TranslateViaMesh rejects invalid target lang");
+    await DThrowsAsync<ArgumentException>(() => delClient.RenderViewViaMesh([]), "RenderViewViaMesh rejects empty dump");
+    await DThrowsAsync<ArgumentException>(() => delClient.RenderViewViaMesh(new byte[MeshControlClient.MaxRenderDumpBytes + 1]), "RenderViewViaMesh rejects oversized dump");
+    await DThrowsAsync<ArgumentException>(() => delClient.DelegateBuild("../civ13", "main"), "DelegateBuild rejects traversal project");
+    await DThrowsAsync<ArgumentException>(() => delClient.DelegateBuild("civ13", "bad target"), "DelegateBuild rejects invalid target");
+    await DThrowsAsync<ArgumentException>(() => delClient.DelegateBuild("civ13", "main", "../peer"), "DelegateBuild rejects invalid peer id");
+    Console.WriteLine($"Mesh delegation client tests passed ({delAssertions} assertions).");
 }
 
 // ---- Optional live E2E against a running bsm-mesh node ----
@@ -1026,6 +1256,14 @@ if (!string.IsNullOrWhiteSpace(e2eState)) {
     CheckE2e(liveHello.Header["network_exposed"]?.GetValue<bool>() == false, "e2e network_exposed false");
     var liveDoctor = await live.Request("doctor");
     CheckE2e(liveDoctor.Ok && liveDoctor.Header["toolchains"] is JsonObject toolchains && toolchains.ContainsKey("php"), "e2e doctor ok with toolchains.php");
+    var liveMetrics = await live.Request("bsm.metrics");
+    CheckE2e(liveMetrics.Ok
+        && liveMetrics.Header["online"]?.GetValue<bool>() == true
+        && liveMetrics.Text("peer_id") == liveHello.Text("peer_id")
+        && liveMetrics.Header["used_ports"] is JsonArray
+        && liveMetrics.Header["features"] is JsonArray
+        && liveMetrics.Text("provenance") is "measured" or "simulated" or "untested",
+        "e2e bsm.metrics ok with sanitized telemetry");
     var liveDenied = await new MeshClient(e2eInfo!.Port, new string('0', 64), TimeSpan.FromSeconds(5)).Request("bsm.hello");
     CheckE2e(!liveDenied.Ok && liveDenied.Error == "unauthorized", "e2e wrong token refused");
     var liveUnknown = await live.Request("bsm.unknown_test_op");
@@ -1045,6 +1283,11 @@ sealed class FakeHostRunner(Func<string, IReadOnlyList<string>, TimeSpan, Civ13.
 sealed class FakeMeshClient(Func<string, JsonObject?, MeshReply> handler) : IMeshClient {
     public Task<MeshReply> Request(string op, JsonObject? fields = null, byte[]? payload = null, CancellationToken ct = default) =>
         Task.FromResult(handler(op, fields));
+}
+
+sealed class PayloadFakeMeshClient(Func<string, JsonObject?, byte[]?, MeshReply> handler) : IMeshClient {
+    public Task<MeshReply> Request(string op, JsonObject? fields = null, byte[]? payload = null, CancellationToken ct = default) =>
+        Task.FromResult(handler(op, fields, payload));
 }
 
 sealed class HangingMeshClient : IMeshClient {

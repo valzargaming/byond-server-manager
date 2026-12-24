@@ -3,6 +3,7 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Civ13.ServerManagement.Mesh;
 
 namespace Civ13.Launcher.ViewRender;
 
@@ -38,6 +39,7 @@ public sealed class ViewRenderer {
     private readonly RenderRunner run;
     private readonly string commit;
     private readonly string treeHash;
+    private readonly Func<byte[], CancellationToken, Task<RenderResult?>>? meshRender;
     private readonly SemaphoreSlim one = new(1, 1);
     private readonly SemaphoreSlim fetching = new(1, 1);
     private int waiting;
@@ -45,7 +47,8 @@ public sealed class ViewRenderer {
 
     public ViewRenderer(string launcherRoot, string gameDirectory, Func<string?>? findNode = null,
             Func<string, CancellationToken, Task<byte[]>>? download = null, RenderRunner? run = null,
-            string commit = DevtoolsCommit, string treeHash = DevtoolsTreeHash) {
+            string commit = DevtoolsCommit, string treeHash = DevtoolsTreeHash,
+            Func<byte[], CancellationToken, Task<RenderResult?>>? meshRender = null) {
         this.launcherRoot = launcherRoot;
         this.gameDirectory = gameDirectory;
         this.findNode = findNode ?? (() => FindNode(Environment.GetEnvironmentVariable));
@@ -53,7 +56,14 @@ public sealed class ViewRenderer {
         this.run = run ?? Run;
         this.commit = commit;
         this.treeHash = treeHash;
+        this.meshRender = meshRender;
     }
+
+    public static Func<byte[], CancellationToken, Task<RenderResult?>> CreateMeshRenderDelegate(MeshControlClient client) =>
+        async (dump, cancel) => {
+            var result = await client.RenderViewViaMesh(dump, cancel);
+            return result.Ok && result.Value is { } png ? new RenderResult(200, png, null) : null;
+        };
 
     // The folder the pinned renderer lives in.
     public string DevtoolsDirectory => Path.Combine(launcherRoot, DevtoolsFolder, commit);
@@ -61,6 +71,9 @@ public sealed class ViewRenderer {
     public async Task<RenderResult> Render(byte[] dump, CancellationToken cancel) {
         if (dump.Length == 0 || dump.Length > MaxDumpBytes) return RenderResult.Fail(413, $"The view must be 1 byte to {MaxDumpBytes / (1024 * 1024)} MB.");
         if (!LooksLikeDump(dump)) return RenderResult.Fail(400, "That is not a view dump (an object with region, icon_size, appearances, icons and cells).");
+        if (meshRender != null && await TryRenderViaMeshAsync(dump, meshRender, cancel) is { } remote)
+            return remote;
+        if (cancel.IsCancellationRequested) return RenderResult.Fail(503, "Stopped.");
         if (Interlocked.Increment(ref waiting) > MaxWaiting + 1) {
             Interlocked.Decrement(ref waiting);
             return RenderResult.Fail(503, "Busy drawing other views. Try again in a moment.");
@@ -72,6 +85,24 @@ public sealed class ViewRenderer {
         } catch (OperationCanceledException) when (cancel.IsCancellationRequested) {
             return RenderResult.Fail(503, "Stopped.");
         } finally { Interlocked.Decrement(ref waiting); }
+    }
+
+    internal static async Task<RenderResult?> TryRenderViaMeshAsync(
+        byte[] dump,
+        Func<byte[], CancellationToken, Task<RenderResult?>> meshRender,
+        CancellationToken cancel) {
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        budget.CancelAfter(MeshControlClient.DefaultRenderTimeout);
+        try {
+            var result = await meshRender(dump, budget.Token).WaitAsync(budget.Token);
+            if (result is { Status: 200, Png: { } png } && IsValidPng(png))
+                return new RenderResult(200, png, null);
+        } catch (OperationCanceledException) when (cancel.IsCancellationRequested) {
+            return null;
+        } catch (Exception) {
+            return null;
+        }
+        return null;
     }
 
     private async Task<RenderResult> Draw(byte[] dump, CancellationToken cancel) {
@@ -94,13 +125,16 @@ public sealed class ViewRenderer {
             var length = new FileInfo(pngPath).Length;
             if (length < 8 || length > MaxPngBytes) return RenderResult.Fail(500, "The renderer made no usable picture.");
             var png = await File.ReadAllBytesAsync(pngPath, cancel);
-            return png.AsSpan(0, 8).SequenceEqual(PngSignature) ? new RenderResult(200, png, null) : RenderResult.Fail(500, "The renderer made no usable picture.");
+            return IsValidPng(png) ? new RenderResult(200, png, null) : RenderResult.Fail(500, "The renderer made no usable picture.");
         } finally {
             try { Directory.Delete(work, true); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         }
     }
 
     private static readonly byte[] PngSignature = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+    public static bool IsValidPng(byte[]? bytes) =>
+        bytes is { Length: >= 8 and <= MaxPngBytes } && bytes.AsSpan(0, 8).SequenceEqual(PngSignature);
 
     // A cheap shape check before node sees it: one JSON object with the dump's top-level keys.
     public static bool LooksLikeDump(byte[] dump) {
