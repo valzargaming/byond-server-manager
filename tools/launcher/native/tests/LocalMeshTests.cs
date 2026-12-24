@@ -258,7 +258,67 @@ static class LocalMeshTests {
         Require(ran == 1 && serveReplies.Count == 2 && serveReplies[0]["ok"]!.GetValue<bool>() && !serveReplies[1]["ok"]!.GetValue<bool>(),
             "mesh-serve executed only authorized action and replied to both");
 
-        Console.WriteLine($"PASS local mesh: {assertions} assertions; host.json mesh, PHP choice, serve argv, loopback status/doctor/shutdown, --mesh-serve.");
+        // ---- Embedded PHP pin & EnsurePhp fallback (D3 / B1b) ----
+        var embeddedPin = Civ13.Launcher.Program.RequiredMeshPhp();
+        Require(embeddedPin is { Schema: 1, Version: "8.6.1", Platform: "win-x64" }
+            && embeddedPin.Url.StartsWith("https://downloads.php.net/~windows/releases/", StringComparison.Ordinal),
+            "embedded php.json validated");
+        byte[] BuildPortableZip() {
+            using var ms = new MemoryStream();
+            using (var zip = new System.IO.Compression.ZipArchive(ms, System.IO.Compression.ZipArchiveMode.Create, true)) {
+                foreach (var (name, content) in new[] { ("php.exe", "fake-php"), ("ext/php_sodium.dll", "fake-sodium") }) {
+                    using var writer = new StreamWriter(zip.CreateEntry(name).Open(), System.Text.Encoding.ASCII);
+                    writer.Write(content);
+                }
+            }
+            return ms.ToArray();
+        }
+        var portableZip = BuildPortableZip();
+        var portableSha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(portableZip)).ToLowerInvariant();
+        var testPin = embeddedPin with { Sha256 = portableSha };
+        var dlCount = 0;
+        Task FakePortableDownload(string _, string dest, CancellationToken __) { dlCount++; return File.WriteAllBytesAsync(dest, portableZip); }
+
+        // Host bot.php 8.6+ wins without downloading.
+        var ensureHost = await LocalMesh.EnsurePhp(on.Mesh! with { Php = null }, bot, Path.Combine(dir, "ens-host"), testPin,
+            run: step => Answer(step, "{\"version\":\"8.6.1\",\"sodium\":true}"), download: FakePortableDownload, isWindows: true);
+        Require(ensureHost is { Chosen.Source: "host.json bot.php", Downloaded: false } && dlCount == 0, "host PHP avoids download");
+
+        // Explicit mesh.php is final: never downloads even when unsuitable.
+        var ensureExplicit = await LocalMesh.EnsurePhp(on.Mesh!, null, Path.Combine(dir, "ens-explicit"), testPin,
+            run: step => Answer(step, "{\"version\":\"8.3.0\",\"sodium\":true}"), download: FakePortableDownload, isWindows: true);
+        Require(ensureExplicit is { Chosen: null, Downloaded: false } && dlCount == 0, "explicit mesh.php never triggers download");
+
+        // Non-Windows never downloads the Windows PHP zip.
+        var ensureLinux = await LocalMesh.EnsurePhp(on.Mesh! with { Php = null }, bot, Path.Combine(dir, "ens-linux"), testPin,
+            run: step => Answer(step, "{\"version\":\"8.3.0\",\"sodium\":true}"), download: FakePortableDownload, isWindows: false);
+        Require(ensureLinux is { Chosen: null, Downloaded: false } && dlCount == 0, "non-Windows never downloads Windows PHP zip");
+
+        // Windows with old host PHP downloads pinned portable PHP, verifies receipt + php.ini, then reuses cache.
+        var ensureState = Path.Combine(dir, "ens-win");
+        var ensureExe = MeshPhpInstaller.ExecutablePath(ensureState, testPin);
+        var ensureWin = await LocalMesh.EnsurePhp(on.Mesh! with { Php = null }, bot, ensureState, testPin,
+            run: step => step.FileName == ensureExe ? (0, "{\"version\":\"8.6.1\",\"sodium\":true}\n") : (0, "{\"version\":\"8.3.0\",\"sodium\":true}\n"),
+            download: FakePortableDownload, isWindows: true);
+        Require(ensureWin is { Chosen.Suitable: true, Chosen.Source: "portable PHP 8.6.1", Downloaded: true } && dlCount == 1
+            && File.ReadAllText(Path.Combine(Path.GetDirectoryName(ensureWin.Chosen!.Path)!, "php.ini")).Contains("extension=sodium"),
+            $"Windows fallback downloads and probes portable PHP (got {ensureWin.Chosen?.Source}, downloaded={ensureWin.Downloaded}, dl={dlCount})");
+        var ensureCached = await LocalMesh.EnsurePhp(on.Mesh! with { Php = null }, bot, ensureState, testPin,
+            run: step => step.FileName == ensureExe ? (0, "{\"version\":\"8.6.1\",\"sodium\":true}\n") : (0, "{\"version\":\"8.3.0\",\"sodium\":true}\n"),
+            download: FakePortableDownload, isWindows: true);
+        Require(ensureCached is { Chosen.Suitable: true, Chosen.Source: "portable PHP 8.6.1", Downloaded: false } && dlCount == 1,
+            "second EnsurePhp reuses cached portable PHP without downloading");
+
+        // If downloaded PHP fails probe (e.g. missing VC++ runtime / sodium), return null with failure in Tried.
+        var failState = Path.Combine(dir, "ens-fail");
+        var failExe = MeshPhpInstaller.ExecutablePath(failState, testPin);
+        var ensureFail = await LocalMesh.EnsurePhp(on.Mesh! with { Php = null }, bot, failState, testPin,
+            run: step => step.FileName == failExe ? (0, "{\"version\":\"8.6.1\",\"sodium\":false}\n") : (0, "{\"version\":\"8.3.0\",\"sodium\":true}\n"),
+            download: FakePortableDownload, isWindows: true);
+        Require(ensureFail is { Chosen: null, Downloaded: true } && ensureFail.Tried.Last().Problem!.Contains("sodium"),
+            "unsuitable downloaded PHP reported cleanly");
+
+        Console.WriteLine($"PASS local mesh: {assertions} assertions; host.json mesh, PHP choice, serve argv, loopback status/doctor/shutdown, --mesh-serve, portable PHP fallback.");
         return assertions;
     }
 

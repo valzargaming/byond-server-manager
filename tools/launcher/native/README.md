@@ -235,10 +235,13 @@ rigmesh sidecar (`bin/bsm-mesh`, shipped in a follow-up `tools/mesh-node` PR):
 
 `enabled` must be a boolean, `root` an absolute folder (containing `bin/bsm-mesh`
 and `vendor/autoload.php` when enabled), and `php` an optional absolute PHP 8.6+
-file with the `sodium` extension. When `php` is set it is the only interpreter
-tried; otherwise the launcher probes `host.json`'s `bot.php` and then absolute
-entries on `PATH`. A mistake in `"mesh"` is shown on the tab and never stops
-hosting. Launchers before 2.23 ignore the key, so schema 1 is unchanged.
+file with the `sodium` extension. When `php` is set it is the only interpreter tried (never replaced);
+otherwise the launcher probes `host.json`'s `bot.php`, absolute entries on
+`PATH`, and (on Windows, if no suitable host PHP 8.6+ with `sodium` is found)
+downloads and SHA-256 verifies the pinned portable PHP (`tools/php/version.json`)
+into `<launcher data>/mesh/php/<version>`. A mistake in `"mesh"` is shown on the
+tab and never stops hosting. Launchers before 2.23 ignore the key, so schema 1
+is unchanged.
 
 The node runs only on `127.0.0.1` with a per-launch token in the new
 `<launcher data>/mesh` subfolder (`%LOCALAPPDATA%\Civ13\mesh` by default), with

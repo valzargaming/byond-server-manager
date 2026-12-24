@@ -424,6 +424,90 @@ Console.WriteLine($"Mesh client tests passed ({assertions} assertions).");
     Console.WriteLine($"Region placement tests passed ({placeAssertions} assertions).");
 }
 
+// ---- MeshPhpPin & MeshPhpInstaller ----
+{
+    var pinAssertions = 0;
+    void ICheck(bool cond, string name) { pinAssertions++; if (!cond) throw new Exception("PHP installer failed: " + name); }
+    void IThrows<T>(Action action, string name) where T : Exception {
+        try { action(); } catch (T) { pinAssertions++; return; }
+        throw new Exception("PHP installer did not reject: " + name);
+    }
+    const string validHash = "48dc7691fd204713785e348f1556abf799524ef53694d5b237de388342dbe397";
+    const string ntsUrl = "https://downloads.php.net/~windows/releases/archives/php-8.6.1-nts-Win32-vs18-x64.zip";
+    const string tsUrl = "https://downloads.php.net/~windows/releases/php-8.6.1-Win32-vs18-x64.zip";
+    var goodJson = $$"""{"schema":1,"version":"8.6.1","platform":"win-x64","url":"{{ntsUrl}}","sha256":"{{validHash}}"}""";
+    var parsedPin = MeshPhpPin.Read(goodJson);
+    ICheck(parsedPin is { Schema: 1, Version: "8.6.1", Platform: "win-x64", Url: ntsUrl, Sha256: validHash }, "valid nts pin");
+    ICheck(MeshPhpPin.Read(goodJson.Replace(ntsUrl, tsUrl)).Url == tsUrl, "valid ts pin");
+    IThrows<InvalidDataException>(() => MeshPhpPin.Read(goodJson.Replace("https://", "http://")), "http rejected");
+    IThrows<InvalidDataException>(() => MeshPhpPin.Read(goodJson.Replace("downloads.php.net", "evil.example")), "wrong host rejected");
+    IThrows<InvalidDataException>(() => MeshPhpPin.Read(goodJson.Replace("/archives/", "/archives/../evil/")), "traversal url rejected");
+    IThrows<InvalidDataException>(() => MeshPhpPin.Read(goodJson.Replace("downloads.php.net", "user:pass@downloads.php.net")), "userinfo rejected");
+    IThrows<InvalidDataException>(() => MeshPhpPin.Read(goodJson.Replace("downloads.php.net", "downloads.php.net:444")), "non-default port rejected");
+    IThrows<InvalidDataException>(() => MeshPhpPin.Read(goodJson.Replace("8.6.1", "8.5.9")), "PHP < 8.6 rejected");
+    IThrows<InvalidDataException>(() => MeshPhpPin.Read(goodJson.Replace("win-x64", "linux-x64")), "wrong platform rejected");
+    IThrows<InvalidDataException>(() => MeshPhpPin.Read(goodJson.Replace(validHash, "ABCD" + validHash[4..])), "uppercase/bad sha256 rejected");
+    IThrows<InvalidDataException>(() => MeshPhpPin.Read("""{"schema":1,"Schema":1}"""), "duplicate case-insensitive keys rejected");
+
+    static byte[] BuildZip(params (string Name, string Content)[] entries) {
+        using var ms = new MemoryStream();
+        using (var zip = new System.IO.Compression.ZipArchive(ms, System.IO.Compression.ZipArchiveMode.Create, true)) {
+            foreach (var (name, content) in entries) {
+                var e = zip.CreateEntry(name);
+                using var w = new StreamWriter(e.Open(), Encoding.ASCII);
+                w.Write(content);
+            }
+        }
+        return ms.ToArray();
+    }
+    var phpState = Path.Combine(Path.GetTempPath(), "mesh-php-inst-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(phpState);
+    try {
+        var goodZip = BuildZip(("php.exe", "fake-exe"), ("ext/php_sodium.dll", "fake-sodium"));
+        var goodSha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(goodZip)).ToLowerInvariant();
+        var pin = new MeshPhpPin(1, "8.6.1", "win-x64", ntsUrl, goodSha);
+        var downloads = 0;
+        Task FakeDownload(string _, string dest, CancellationToken __) {
+            downloads++;
+            return File.WriteAllBytesAsync(dest, goodZip);
+        }
+        var exe = await MeshPhpInstaller.Ensure(pin, phpState, FakeDownload);
+        ICheck(downloads == 1 && File.Exists(exe) && File.Exists(Path.Combine(Path.GetDirectoryName(exe)!, MeshPhpInstaller.ReceiptFile)), "downloaded and extracted");
+        var ini = File.ReadAllText(Path.Combine(Path.GetDirectoryName(exe)!, "php.ini"));
+        ICheck(ini.Contains("extension=sodium"), "php.ini enables sodium");
+        var cached = await MeshPhpInstaller.Ensure(pin, phpState, FakeDownload);
+        ICheck(cached == exe && downloads == 1, "second Ensure reuses cached install");
+
+        // Tampered receipt forces clean re-download.
+        File.WriteAllText(Path.Combine(Path.GetDirectoryName(exe)!, MeshPhpInstaller.ReceiptFile), "{bad");
+        ICheck(MeshPhpInstaller.InstalledExecutable(phpState, pin) == null, "corrupt receipt ignored");
+        var repaired = await MeshPhpInstaller.Ensure(pin, phpState, FakeDownload);
+        ICheck(repaired == exe && downloads == 2, "corrupt receipt triggers re-download");
+
+        // SHA-256 mismatch leaves no part, staging, or target folder behind.
+        var badDir = Path.Combine(phpState, "mismatch");
+        var mismatchCaught = false;
+        try {
+            await MeshPhpInstaller.Ensure(pin with { Sha256 = new string('0', 64) }, badDir, FakeDownload);
+        } catch (InvalidDataException) { mismatchCaught = true; }
+        ICheck(mismatchCaught && MeshPhpInstaller.InstalledExecutable(badDir, pin) == null
+            && !Directory.EnumerateFileSystemEntries(Path.Combine(badDir, MeshPhpInstaller.InstallFolder)).Any(), "hash mismatch cleans up");
+
+        // Unsafe zip entries and missing ext/php_sodium.dll rejected.
+        foreach (var (badZip, why) in new[] {
+            (BuildZip(("../evil.txt", "x"), ("php.exe", "x"), ("ext/php_sodium.dll", "x")), "zip-slip"),
+            (BuildZip(("C:evil.txt", "x"), ("php.exe", "x"), ("ext/php_sodium.dll", "x")), "drive-letter"),
+            (BuildZip(("php.exe", "x")), "missing sodium dll"),
+        }) {
+            var badZipPath = Path.Combine(phpState, Guid.NewGuid().ToString("N") + ".zip");
+            var extractDir = Path.Combine(phpState, "ex-" + Guid.NewGuid().ToString("N"));
+            File.WriteAllBytes(badZipPath, badZip);
+            IThrows<InvalidDataException>(() => MeshPhpInstaller.ExtractVerifiedZip(badZipPath, extractDir), why);
+        }
+    } finally { Directory.Delete(phpState, true); }
+    Console.WriteLine($"Mesh PHP installer tests passed ({pinAssertions} assertions).");
+}
+
 // ---- Optional live E2E against a running bsm-mesh node ----
 var e2eState = Environment.GetEnvironmentVariable("MESH_E2E_STATE");
 if (!string.IsNullOrWhiteSpace(e2eState)) {

@@ -7,6 +7,7 @@ on:
       - tools/server-management/Core/**
       - tools/server-management/Mesh/**
       - tools/byond/version.json
+      - tools/php/version.json
       - .github/workflows/native-launcher.yml
       - .github/workflows/native-launcher-release.yml
   pull_request:
@@ -15,6 +16,7 @@ on:
       - tools/server-management/Core/**
       - tools/server-management/Mesh/**
       - tools/byond/version.json
+      - tools/php/version.json
       - .github/workflows/native-launcher.yml
       - .github/workflows/native-launcher-release.yml
   workflow_dispatch:
