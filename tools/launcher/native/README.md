@@ -223,6 +223,23 @@ details and in the console, and one marked enabled is reported as not run. A mis
 in the list is reported the same way and never stops the top game from being
 hosted. Launchers before 2.1 skip both keys, so schema 1 is unchanged.
 
+### Games tab
+
+When `control.group` is set the window adds a **Games** tab: every standalone game this host can run beside its main
+world. It shows `shard_group.py games` (`host_games.py` in Civ13) every 5 seconds while open: one row per game with its
+switch, state, port, players and what needs you. The main world is the first row and is not switched here.
+
+| Button or link | What it does |
+| --- | --- |
+| **Switch on…** | Asks `game-on` what it will do, shows that, and after a yes runs it with `--apply`. The first time it makes the game's group file and folders, then the launcher restarts the host service, which leaves the worlds running. |
+| **Switch off…** | The same with `game-off`. The question says who is playing and whether they get a countdown and a save. The game stays off, whatever restarts, until it is switched on. |
+| **Show on Host server** | Opens the Host server tab with that game picked under **Server**, to start, stop, update or set it up in detail. |
+| **Setup**, **Management**, **Configuration**, **Troubleshooting** | Open that part of the chosen game's guide, `docs/hosting/<id>.md` in Civ13. **All games** opens the page about all of them. |
+
+The list, the names and the states come from the script, so a game added there needs no launcher release. A host whose
+Civ13 copy is older than the tab is told to update it. `tests/LocalGamesTests.cs` covers the argv, answers, buttons and
+guide addresses.
+
 ### More servers: the persistent station and Outbreak
 
 All regions > More > **Station server…** sets up the persistent orbital station as a
@@ -237,7 +254,7 @@ Everything below it then acts on that one: the board, both button rows, Host set
 Hub names, Daily maintenance, front door and ports, and **Save, update and restart** here
 and on the Updates tab. The same row sums up the server that is not shown.
 **Restart host service** restarts the one service that runs both; the worlds keep running.
-The Civilizationbot, Player help, Translator and Transfer agents tabs and the phone panel stay with the
+The Games, Civilizationbot, Player help, Translator and Transfer agents tabs and the phone panel stay with the
 main world. The manager runs once per server, here and with `--manage`.
 
 `host.json` does not change. The main group's config names the station's in `also_serve`,
@@ -294,7 +311,7 @@ publish\Civ13.exe --render-tabs D:\temp\launcher-fixture\launcher D:\temp\launch
 ```
 
 `--render-tabs` builds the window from that folder's `host.json`, asks its scripts
-only for `status`, `check-update`, `help-status` and `transfer-agents-status`, and
+only for `status`, `check-update`, `help-status`, `transfer-agents-status` and `games`, and
 writes one PNG per tab at 96 DPI. The fixture's scripts are stand-ins that print fixed answers covering every
 state and refuse every other action. CI draws them on each launcher pull request and
 uploads them with the executable. Add `--single` to `make` for a host without a

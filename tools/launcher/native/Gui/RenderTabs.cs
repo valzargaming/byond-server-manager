@@ -226,6 +226,38 @@ internal sealed partial class LauncherWindow {
             throw new InvalidOperationException("Transfer agents did not apply the next status after its pending check completed.");
     }
 
+    // One read at a time, buttons that follow the chosen game, and a list that survives a failed read without them.
+    private async Task VerifyGames(HostControl control) {
+        void Require(bool condition, string message) { if (!condition) throw new InvalidOperationException("Games tab: " + message); }
+        await gamesRefresh;
+        if (gamesList is not { } list || gamesOn is not { } on || gamesOff is not { } off || gamesShow is not { } show || games is not { } known)
+            throw new InvalidOperationException("Games tab: it was not built.");
+        void Choose(string id) {
+            foreach (ListViewItem item in list.Items) if ((item.Tag as HostedGame)?.Id == id) { item.Selected = true; return; }
+            throw new InvalidOperationException("Games tab: no row for " + id);
+        }
+        Require(known is { Ok: true, Games.Count: 8 } && list.Items.Count == 8, "the fixture's games are not listed.");
+        Choose("main-world");
+        Require(!on.Enabled && !off.Enabled && show.Enabled, "the main world can be switched.");
+        Choose("deep-crew");
+        Require(on.Enabled && !off.Enabled && !show.Enabled && gamesGuideTitle?.Text == "Deep Crew guide:", "a game that is not set up offers the wrong buttons.");
+        Choose("station");
+        Require(!on.Enabled && off.Enabled && show.Enabled, "a running game offers the wrong buttons.");
+        var delayed = new TaskCompletionSource<HostedGames>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var checks = 0;
+        Task<HostedGames> Read() => ++checks == 1 ? delayed.Task : Task.FromResult(known);
+        var first = RefreshGames(control, Read);
+        try { Require(RefreshGames(control, Read).IsCompletedSuccessfully && checks == 1, "a second read started while the first was pending."); }
+        finally { delayed.TrySetResult(new HostedGames(false, [], "Fixture read failed.")); }
+        await first;
+        Require(list.Items.Count == 8 && SelectedGame()?.Id == "station" && !off.Enabled, "a failed read lost the list or kept its buttons.");
+        await RefreshGames(control, Read);
+        Require(checks == 2 && off.Enabled, "the next read did not bring the buttons back.");
+        show.PerformClick();
+        Require(tabs.SelectedTab == hostPage && host?.Control?.Group == servedGroups[1].Group, "Show on Host server did not show the game.");
+        groupPicker.SelectedIndex = 0;
+    }
+
     // The picker shows the second group, everything on the tab follows it, and the main world comes back as it was.
     private async Task VerifyServerGroups(string output) {
         async Task Shows(int index, string region) {
@@ -261,6 +293,7 @@ internal sealed partial class LauncherWindow {
             if (botProfile != null) await RefreshBot();
             if (host.Control is { Group: not null } helpControl) await RefreshHelp(helpControl);
             if (host.Control is { Group: not null } transferControl) await RefreshTransferAgents(transferControl);
+            if (host.Control is { Group: not null } gamesControl) await RefreshGames(gamesControl);
             if (darkMode.Checked && !SystemInformation.HighContrast) {
                 // The dark fixture starts from its persisted setting, then exercises the same
                 // toggle used by players after the host tabs and their child controls exist.
@@ -317,6 +350,8 @@ internal sealed partial class LauncherWindow {
             if (host.Control is { Group: not null } control) {
                 await VerifyTranslatorRefresh(control);
                 await VerifyTransferAgentsRefresh(control);
+                await VerifyGames(control);
+                console.WriteLine("Games tab verified.");
                 using var records = new PlayerRecordsDialog(control);
                 await records.VerifyReportRefresh();
                 console.WriteLine("Player records refresh verified.");

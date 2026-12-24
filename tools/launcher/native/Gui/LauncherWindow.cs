@@ -712,6 +712,7 @@ internal sealed partial class LauncherWindow : Form {
     private void AddHostTabs(HostProfile profile) {
         hostMain = profile;
         tabs.TabPages.Add(hostPage = BuildHostPage(profile));
+        if (profile.Control is { Group: not null } gamesControl) tabs.TabPages.Add(BuildGamesPage(gamesControl));
         if (profile.Bot is { } bot) tabs.TabPages.Add(BuildBotPage(bot));
         if (profile.Control is { Group: not null } helpControl) tabs.TabPages.Add(BuildHelpPage(helpControl));
         if (profile.Control is { Group: not null } translatorControl) tabs.TabPages.Add(BuildTranslatorPage(translatorControl));
