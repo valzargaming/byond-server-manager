@@ -253,6 +253,8 @@ internal sealed partial class LauncherWindow {
         Require(list.Items.Count == 8 && SelectedGame()?.Id == "station" && !off.Enabled, "a failed read lost the list or kept its buttons.");
         await RefreshGames(control, Read);
         Require(checks == 2 && off.Enabled, "the next read did not bring the buttons back.");
+        // A button takes a click only while its tab is shown.
+        tabs.SelectedTab = tabs.TabPages.Cast<TabPage>().Single(page => page.Contains(show));
         show.PerformClick();
         Require(tabs.SelectedTab == hostPage && host?.Control?.Group == servedGroups[1].Group, "Show on Host server did not show the game.");
         groupPicker.SelectedIndex = 0;
