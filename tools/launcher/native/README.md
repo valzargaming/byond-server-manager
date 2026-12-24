@@ -223,6 +223,29 @@ details and in the console, and one marked enabled is reported as not run. A mis
 in the list is reported the same way and never stops the top game from being
 hosted. Launchers before 2.1 skip both keys, so schema 1 is unchanged.
 
+### Mesh tab
+
+An optional `"mesh"` section in `host.json` adds a **Mesh** tab for a local
+rigmesh sidecar (`bin/bsm-mesh`, shipped in a follow-up `tools/mesh-node` PR):
+
+```json
+"mesh": {"enabled": true, "root": "D:/GitHub/byond-server-manager/tools/mesh-node",
+         "php": "C:/php-8.6.1/php.exe"}
+```
+
+`enabled` must be a boolean, `root` an absolute folder (containing `bin/bsm-mesh`
+and `vendor/autoload.php` when enabled), and `php` an optional absolute PHP 8.6+
+file with the `sodium` extension. When `php` is set it is the only interpreter
+tried; otherwise the launcher probes `host.json`'s `bot.php` and then absolute
+entries on `PATH`. A mistake in `"mesh"` is shown on the tab and never stops
+hosting. Launchers before 2.23 ignore the key, so schema 1 is unchanged.
+
+The node runs only on `127.0.0.1` with a per-launch token in the new
+`<launcher data>/mesh` subfolder (`%LOCALAPPDATA%\Civ13\mesh` by default), with
+networking off. It starts when the window opens if enabled (never during
+`--render-tabs`) and stops when the launcher closes. **Start**, **Stop**,
+**Refresh** and **Doctor** inspect and control that local sidecar only.
+
 ### Games tab
 
 When `control.group` is set the window adds a **Games** tab: every standalone game this host can run beside its main

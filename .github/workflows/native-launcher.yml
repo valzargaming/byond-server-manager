@@ -5,6 +5,7 @@ on:
     paths:
       - tools/launcher/native/**
       - tools/server-management/Core/**
+      - tools/server-management/Mesh/**
       - tools/byond/version.json
       - .github/workflows/native-launcher.yml
       - .github/workflows/native-launcher-release.yml
@@ -12,6 +13,7 @@ on:
     paths:
       - tools/launcher/native/**
       - tools/server-management/Core/**
+      - tools/server-management/Mesh/**
       - tools/byond/version.json
       - .github/workflows/native-launcher.yml
       - .github/workflows/native-launcher-release.yml
@@ -57,7 +59,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & ./tools/launcher/native/publish/Civ13.exe --render-tabs (Join-Path $fixture 'launcher') $render
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          foreach ($tab in 'hostserver', 'games', 'civilizationbot', 'playerhelp', 'transferagents', 'updates') {
+          foreach ($tab in 'hostserver', 'games', 'civilizationbot', 'playerhelp', 'transferagents', 'mesh', 'updates') {
             $png = Join-Path $render "$tab.png"
             if (!(Test-Path -LiteralPath $png -PathType Leaf) -or (Get-Item -LiteralPath $png).Length -lt 2000) { throw "No render of the $tab tab." }
           }
@@ -73,7 +75,7 @@ jobs:
           $output | ForEach-Object { Write-Output $_ }
           if ($code -ne 0) { exit $code }
           if ($output -notcontains 'Dark skin rendering verified.') { throw 'The dark render did not load the requested skin.' }
-          foreach ($tab in 'play', 'hostserver', 'games', 'civilizationbot', 'playerhelp', 'translator', 'transferagents', 'updates') {
+          foreach ($tab in 'play', 'hostserver', 'games', 'civilizationbot', 'playerhelp', 'translator', 'transferagents', 'mesh', 'updates') {
             $png = Join-Path $dark "$tab.png"
             if (!(Test-Path -LiteralPath $png -PathType Leaf) -or (Get-Item -LiteralPath $png).Length -lt 2000) { throw "No dark render of the $tab tab." }
           }
