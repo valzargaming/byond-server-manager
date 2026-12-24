@@ -35,6 +35,8 @@ public static class Program {
         output.WriteLine("      Safe fixes run by themselves; anything that could lose player data waits for you in the launcher.");
         output.WriteLine("  --mesh-serve [--once] [--read-only] [--root <absolute folder>]");
         output.WriteLine("      Execute authorized remote rigmesh actions for host.json's region group without the window.");
+        output.WriteLine("  --mesh status|doctor|peers|tunnels|pair-begin|pair-accept|revoke|estop [--root <absolute folder>]");
+        output.WriteLine("      Inspect and manage the local rigmesh node and planned loopback tunnels.");
         output.WriteLine("  --render-tabs <launcher data folder> <output folder>");
         output.WriteLine("      Draw the hosting tabs to PNG files for review, from that folder's host.json. Starts nothing.");
         output.WriteLine("Run without options for the normal launcher. The launcher is optional for BYOND gameplay.");
@@ -116,6 +118,14 @@ public static class Program {
                 ConsoleCancelEventHandler cancel = (_, e) => { e.Cancel = true; stop.Cancel(); };
                 Console.CancelKeyPress += cancel;
                 try { return await MeshServeCommand.Run(args, Console.Out, stop.Token); }
+                finally { Console.CancelKeyPress -= cancel; }
+            }
+            // Cross-OS mesh inspection and pairing CLI over local loopback IPC.
+            if (args.Length > 0 && args[0] == MeshCommand.Option) {
+                using var stop = new CancellationTokenSource();
+                ConsoleCancelEventHandler cancel = (_, e) => { e.Cancel = true; stop.Cancel(); };
+                Console.CancelKeyPress += cancel;
+                try { return await MeshCommand.Run(args, Console.Out, stop.Token); }
                 finally { Console.CancelKeyPress -= cancel; }
             }
             if (!OperatingSystem.IsWindows() || !Environment.Is64BitOperatingSystem)
@@ -233,7 +243,7 @@ public static class Program {
             }
         } catch (Exception e) {
             Console.Error.WriteLine("Civ13: " + e.Message);
-            if (!(args.Length > 0 && args[0] is "--apply-update" or ManageCommand.Option or WebPanel.PanelCommand.Option or MeshServeCommand.Option or BotCommand.Option or WmiHealth.Option or MidiKeyboard.Option) && !Console.IsInputRedirected) { Console.WriteLine("Press Enter to close."); Console.ReadLine(); }
+            if (!(args.Length > 0 && args[0] is "--apply-update" or ManageCommand.Option or WebPanel.PanelCommand.Option or MeshServeCommand.Option or MeshCommand.Option or BotCommand.Option or WmiHealth.Option or MidiKeyboard.Option) && !Console.IsInputRedirected) { Console.WriteLine("Press Enter to close."); Console.ReadLine(); }
             return 1;
         }
     }

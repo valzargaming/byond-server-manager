@@ -9,8 +9,8 @@ The earlier history of these files stays in Civ13/Civ13.
 
 | Path | What |
 | --- | --- |
-| `tools/launcher/` | The launcher (`native/` is the Windows app, plus cross-OS `--manage`, `--web-panel` and `--mesh-serve`) |
-| `tools/server-management/` | Manager library, `Mesh` remote-control core (`IMeshClient`, `MeshActionPolicy`, `MeshHostRunner`, `MeshActionWorker`, `RegionPlacement`), transfer contract, tests |
+| `tools/launcher/` | The launcher (`native/` is the Windows app, plus cross-OS `--manage`, `--web-panel`, `--mesh-serve` and `--mesh`) |
+| `tools/server-management/` | Manager library, `Mesh` remote-control core (`IMeshClient`, `MeshConfig`, `MeshControlClient`, `MeshActionPolicy`, `MeshHostRunner`, `MeshActionWorker`, `RegionPlacement`), transfer contract, tests |
 | `tools/manager-log-tests/` | Manager log fixture used by the launcher tests |
 | `tools/byond/version.json` | BYOND pin embedded in the launcher (copy of Civ13's) |
 | `tools/php/version.json` | Pinned portable PHP 8.6+ (`win-x64`) fallback embedded in the launcher for the Mesh node |

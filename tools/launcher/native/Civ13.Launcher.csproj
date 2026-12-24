@@ -5,7 +5,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AssemblyName>Civ13</AssemblyName>
-    <Version>2.25.0</Version>
+    <Version>2.26.0</Version>
     <Company>Civ13</Company>
     <Product>Civ13 Launcher</Product>
     <Description>Portable Civ13 launcher with verified client and launcher updates</Description>
@@ -61,6 +61,7 @@
     <Compile Include="LocalGames.cs" />
     <Compile Include="LocalMesh.cs" />
     <Compile Include="MeshServeCommand.cs" />
+    <Compile Include="MeshCommand.cs" />
     <Compile Include="StartMenuShortcut.cs" />
     <Compile Include="DiscordPresence.cs" />
     <Compile Include="GamePresence.cs" />

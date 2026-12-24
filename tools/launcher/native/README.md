@@ -258,6 +258,13 @@ over `bsm.reply`. Multi-host `status` entries with `"state": "remote"` and an
 optional `"host"` id appear as **Remote** on the region board and phone panel
 instead of an unknown-state error; single-host status output is unchanged.
 
+`Civ13.exe --mesh status|doctor|peers|tunnels|pair-begin|pair-accept|revoke|estop`
+inspects and manages the local rigmesh node over loopback IPC (and prints planned
+loopback tunnels offline when run as `--mesh tunnels` without `--sync`). When a
+group config declares remote regions and the local rigmesh node is running,
+`ManagerSession` automatically routes remote region actions over `MeshHostRunner`;
+single-host groups never wrap `LocalHostRunner`.
+
 ### Games tab
 
 When `control.group` is set the window adds a **Games** tab: every standalone game this host can run beside its main
