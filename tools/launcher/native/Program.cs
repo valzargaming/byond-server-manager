@@ -55,6 +55,14 @@ public static class Program {
         return reader.ReadToEnd();
     }
     public static ByondRequirement RequiredByond() => ByondRequirement.Read(BundledByond());
+    public static string BundledMeshPhp() {
+        using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("php.json")
+            ?? throw new InvalidOperationException("Bundled PHP pin missing.");
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
+    public static Civ13.ServerManagement.Mesh.MeshPhpPin RequiredMeshPhp() =>
+        Civ13.ServerManagement.Mesh.MeshPhpPin.Read(BundledMeshPhp());
     public static async Task<int> Main(string[] args) {
         try {
             var version = Assembly.GetExecutingAssembly().GetName().Version!;
@@ -77,6 +85,7 @@ public static class Program {
             }
             if (args.SequenceEqual(["--self-check"])) {
                 RequiredByond().Validate();
+                RequiredMeshPhp().Validate();
                 Console.WriteLine("PASS: embedded BYOND manifest and native launcher entrypoint.");
                 return 0;
             }
