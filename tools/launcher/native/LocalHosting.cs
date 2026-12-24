@@ -24,9 +24,14 @@ public sealed record HostGroup(string Config, string ShardScript, string Deploy,
 // A group the host service runs, as the Host server tab lists it.
 public sealed record ServedGroup(string Name, HostGroup Group);
 public sealed record HostProfile(string GameDirectory, string World, int Port, HostBot? Bot, HostUpdate? Update = null, HostControl? Control = null,
-    string Name = LocalHosting.DefaultGameName, IReadOnlyList<HostGame>? Games = null, string? GamesProblem = null) {
+    string Name = LocalHosting.DefaultGameName, IReadOnlyList<HostGame>? Games = null, string? GamesProblem = null,
+    HostMesh? Mesh = null, string? MeshProblem = null) {
     public IReadOnlyList<HostGame> OtherGames => Games ?? [];
 }
+// The rigmesh node this launcher runs beside it (host.json "mesh"; launchers before 2.23 skip it). Root is a
+// BSM tools/mesh-node folder with bin/bsm-mesh and its Composer vendor folder; Php is optional and, when set,
+// is the only PHP tried (see MeshPhp). Enabled false keeps the tab but never starts the node.
+public sealed record HostMesh(bool Enabled, string Root, string? Php);
 // Another game this host can run besides the one at the top of host.json (host.json "games"). Each
 // is written out in full so it can be switched on later, but this launcher only runs the top game:
 // a game here is never started, and one marked enabled is shown as a problem, not run.
@@ -101,7 +106,34 @@ public static class LocalHosting {
         string? gamesProblem = null;
         try { games = Games(json, name, port, control?.Group?.Config); }
         catch (InvalidDataException e) { gamesProblem = e.Message; }
-        return new HostProfile(game, world, port, bot, update, control, name, games, gamesProblem);
+        // Nor does a mistake in the mesh section: the node is an add-on, never a reason not to host.
+        HostMesh? mesh = null;
+        string? meshProblem = null;
+        try { mesh = Mesh(json); }
+        catch (InvalidDataException e) { meshProblem = e.Message; }
+        return new HostProfile(game, world, port, bot, update, control, name, games, gamesProblem, mesh, meshProblem);
+    }
+
+    // host.json "mesh": optional, and launchers before 2.23 skip it, so schema 1 is unchanged.
+    // { "enabled": true, "root": "<absolute tools/mesh-node folder>", "php": "<optional absolute php>" }
+    // A node that is off only needs an absolute root; one that is on must point at a ready mesh-node.
+    private static HostMesh? Mesh(JsonElement json) {
+        if (!json.TryGetProperty("mesh", out var mesh) || mesh.ValueKind == JsonValueKind.Null) return null;
+        if (mesh.ValueKind != JsonValueKind.Object) throw new InvalidDataException("host.json mesh must be an object.");
+        if (!mesh.TryGetProperty("enabled", out var flag) || flag.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            throw new InvalidDataException("host.json mesh needs enabled: true or false.");
+        var enabled = flag.ValueKind == JsonValueKind.True;
+        var root = Text(mesh, "root");
+        if (!Path.IsPathFullyQualified(root)) throw new InvalidDataException("host.json mesh.root must be an absolute folder.");
+        root = Path.GetFullPath(root);
+        string? php = null;
+        if (mesh.TryGetProperty("php", out var phpJson) && phpJson.ValueKind != JsonValueKind.Null) php = AbsoluteFile(Text(mesh, "php"), "mesh.php");
+        if (enabled) {
+            if (!Directory.Exists(root)) throw new InvalidDataException("host.json mesh.root must be an existing absolute folder.");
+            if (!File.Exists(Path.Combine(root, "bin", "bsm-mesh")) || !File.Exists(Path.Combine(root, "vendor", "autoload.php")))
+                throw new InvalidDataException("host.json mesh.root must be a mesh-node folder with bin/bsm-mesh and vendor/autoload.php (run composer install there).");
+        }
+        return new HostMesh(enabled, root, php);
     }
 
     // host.json "games": optional, and launchers before 2.1 skip it, so schema 1 is unchanged.

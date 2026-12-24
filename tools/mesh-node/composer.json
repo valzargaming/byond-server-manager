@@ -1,0 +1,46 @@
+{
+    "name": "valzargaming/bsm-mesh",
+    "description": "BYOND Server Manager's rigmesh node: the launcher's sidecar for pairing, remote control and placement across machines.",
+    "type": "project",
+    "license": "MIT",
+    "repositories": [
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh" },
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-protocol" },
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-env" },
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-security" },
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-placement" },
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-hardware" },
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-transport" },
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-discord" },
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-bench" }
+    ],
+    "require": {
+        "php": "^8.6",
+        "ext-sodium": "*",
+        "valgorithms/rigmesh": "dev-master"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^12.0 || ^11.5"
+    },
+    "autoload": {
+        "psr-4": {
+            "Valzargaming\\BsmMesh\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Valzargaming\\BsmMesh\\Tests\\": "tests/"
+        }
+    },
+    "bin": [
+        "bin/bsm-mesh"
+    ],
+    "scripts": {
+        "test": "phpunit"
+    },
+    "config": {
+        "sort-packages": true
+    },
+    "minimum-stability": "dev",
+    "prefer-stable": true
+}

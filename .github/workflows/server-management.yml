@@ -62,6 +62,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet run --project tools/manager-log-tests/ManagerLogTests.csproj --no-restore --configuration Release --disable-build-servers -p:UseSharedCompilation=false
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet restore tools/server-management/Mesh.Tests/Mesh.Tests.csproj --configfile tools/server-management/NuGet.Config -p:NuGetAudit=false --disable-parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet run --project tools/server-management/Mesh.Tests/Mesh.Tests.csproj --no-restore --configuration Release --disable-build-servers -p:UseSharedCompilation=false
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet restore tools/launcher/native/tests/ManagementPresentation/ManagementPresentation.csproj --configfile tools/launcher/native/tests/ManagementPresentation/NuGet.Config -p:NuGetAudit=false --disable-parallel
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet run --project tools/launcher/native/tests/ManagementPresentation/ManagementPresentation.csproj --no-restore --configuration Release --disable-build-servers -p:UseSharedCompilation=false
