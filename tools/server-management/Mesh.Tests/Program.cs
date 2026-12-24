@@ -150,6 +150,280 @@ silent.Stop();
 
 Console.WriteLine($"Mesh client tests passed ({assertions} assertions).");
 
+// ---- MeshActionPolicy ----
+{
+    var policyAssertions = 0;
+    void PCheck(bool cond, string name) { policyAssertions++; if (!cond) throw new Exception("Policy failed: " + name); }
+    var observe = new HashSet<string> { MeshScopes.Observe };
+    var lifecycle = new HashSet<string> { MeshScopes.Lifecycle };
+    var control = new HashSet<string> { MeshScopes.Control };
+    var all = MeshScopes.All;
+    const string receipt = "rcpt_12345678";
+
+    foreach (var v in new[] { "status", "diagnose", "check-update" }) {
+        PCheck(MeshActionPolicy.Authorize("shard_group", null, [v], observe) is { Allowed: true, RequiredScope: MeshScopes.Observe }, "group observe " + v);
+        PCheck(MeshActionPolicy.Authorize("shard_group", "ocean", [v, "--region", "ocean"], observe) is { Allowed: true, Region: "ocean" }, "group observe region " + v);
+        PCheck(MeshActionPolicy.Authorize("gaia_host", null, [v], observe).Allowed, "gaia observe " + v);
+        PCheck(!MeshActionPolicy.Authorize("shard_group", null, [v], lifecycle).Allowed, "wrong scope refused " + v);
+    }
+    foreach (var v in new[] { "start", "thaw" }) {
+        PCheck(MeshActionPolicy.Authorize("shard_group", "ocean", [v, "--region", "ocean"], lifecycle).Allowed, "lifecycle " + v);
+        PCheck(!MeshActionPolicy.Authorize("shard_group", null, [v], all).Allowed, "all-region refused " + v);
+        PCheck(!MeshActionPolicy.Authorize("shard_group", "ocean", [v, "--region", "ocean"], observe).Allowed, "observe cannot " + v);
+    }
+    foreach (var v in new[] { "stop", "restart", "freeze" }) {
+        PCheck(!MeshActionPolicy.Authorize("shard_group", "ocean", [v, "--region", "ocean"], all).Allowed, "unconfirmed refused " + v);
+        PCheck(!MeshActionPolicy.Authorize("shard_group", "ocean", [v, "--region", "ocean"], all, confirmed: true, receiptId: "short").Allowed, "short receipt refused " + v);
+        PCheck(MeshActionPolicy.Authorize("shard_group", "ocean", [v, "--region", "ocean"], lifecycle, confirmed: true, receiptId: receipt).Allowed, "confirmed allowed " + v);
+        PCheck(!MeshActionPolicy.Authorize("shard_group", null, [v], all, confirmed: true, receiptId: receipt).Allowed, "all-region confirmed refused " + v);
+    }
+    PCheck(MeshActionPolicy.Authorize("shard_group", "ocean", ["stage", "--region", "ocean"], control).Allowed, "stage allowed with control");
+    PCheck(!MeshActionPolicy.Authorize("shard_group", "ocean", ["stage", "--region", "ocean"], lifecycle).Allowed, "stage requires control");
+    PCheck(MeshActionPolicy.Authorize("shard_group", "ocean", ["heal", "--region", "ocean", "--finding", "L7"], control).Allowed, "heal L7 allowed");
+    PCheck(!MeshActionPolicy.Authorize("shard_group", "ocean", ["heal", "--region", "ocean", "--finding", "Z9"], all).Allowed, "heal unknown finding refused");
+    PCheck(!MeshActionPolicy.Authorize("shard_group", "ocean", ["heal", "--region", "ocean", "--finding", "L3"], all).Allowed, "heal non-host finding refused");
+    PCheck(MeshActionPolicy.Authorize("shard_group", "ocean", ["clear-travel-hold", "--region", "ocean"], control, confirmed: true, receiptId: receipt).Allowed, "clear-travel-hold confirmed allowed");
+    PCheck(!MeshActionPolicy.Authorize("shard_group", "ocean", ["clear-travel-hold", "--region", "ocean"], control).Allowed, "clear-travel-hold requires confirm");
+    PCheck(MeshActionPolicy.Authorize("transfer_agent", "ocean", ["stuck"], observe).Allowed, "transfer stuck allowed");
+    PCheck(!MeshActionPolicy.Authorize("transfer_agent", null, ["stuck"], all).Allowed, "transfer stuck requires region");
+    PCheck(MeshActionPolicy.Authorize("transfer_agent", "ocean", ["abort-stale", "--transfer", "tx-1", "--min-age", "900", "--peer", "mainland"], control).Allowed, "abort-stale allowed");
+    PCheck(!MeshActionPolicy.Authorize("transfer_agent", "ocean", ["abort-stale", "--transfer", "tx-1", "--min-age", "60"], all).Allowed, "abort-stale min-age floor enforced");
+    PCheck(!MeshActionPolicy.Authorize("transfer_agent", "ocean", ["commit", "--transfer", "tx-1"], all).Allowed, "transfer commit refused");
+    PCheck(!MeshActionPolicy.Authorize("gaia_host", "ocean", ["start"], all).Allowed, "gaia_host mutating verb refused");
+    foreach (var bad in new[] { "kill", "force-restart", "update-unsaved", "fresh-world", "group-fresh-world", "epoch", "unlock", "force-unlock", "setup", "config-apply", "deploy", "maintenance", "update-offline", "match-mainland", "update" })
+        PCheck(!MeshActionPolicy.Authorize("shard_group", "ocean", [bad, "--region", "ocean"], all, confirmed: true, receiptId: receipt).Allowed, "forbidden verb refused: " + bad);
+    foreach (var flag in new[] { "--config", "--store", "--peer-store", "--root", "--force", "--skip-countdown", "--unsaved" }) {
+        PCheck(!MeshActionPolicy.Authorize("shard_group", "ocean", ["status", flag, "x"], all).Allowed, "forbidden flag refused: " + flag);
+        PCheck(!MeshActionPolicy.Authorize("shard_group", "ocean", ["status", flag + "=x"], all).Allowed, "forbidden flag= refused: " + flag);
+    }
+    PCheck(!MeshActionPolicy.Authorize("shard_group", "ocean", ["status", "--region", "desert"], all).Allowed, "region mismatch refused");
+    PCheck(!MeshActionPolicy.Authorize("shard_group", "../bad", ["status"], all).Allowed, "path region refused");
+    PCheck(!MeshActionPolicy.Authorize("shard_group", "ocean", ["status\nfoo"], all).Allowed, "newline in arg refused");
+    PCheck(!MeshActionPolicy.Authorize("other_script", null, ["status"], all).Allowed, "unknown script refused");
+    PCheck(!MeshActionPolicy.Authorize("shard_group", null, [], all).Allowed, "empty args refused");
+    PCheck(!MeshActionPolicy.Authorize("shard_group", "ocean", ["status", "--region", "ocean"], new HashSet<string>()).Allowed, "empty scopes refused");
+    Console.WriteLine($"Mesh action policy tests passed ({policyAssertions} assertions).");
+}
+
+// ---- MeshHostRunner & multi-host ReconcileLoop ----
+{
+    var runnerAssertions = 0;
+    void RCheck(bool cond, string name) { runnerAssertions++; if (!cond) throw new Exception("Runner failed: " + name); }
+    var localCalls = new List<(string Script, string[] Args)>();
+    var fakeLocal = new FakeHostRunner((s, a, _) => {
+        localCalls.Add((s, [.. a]));
+        if (a.Contains("diagnose")) {
+            var json = System.Text.Json.JsonDocument.Parse("""
+                {"schema":1,"ok":true,"findings":[
+                  {"id":"L7","region":"mainland","class":"safe","detail":"local","evidence":{},"heal":"L7","step":null},
+                  {"id":"L7","region":"ocean","class":"safe","detail":"remote","evidence":{},"heal":"L7","step":null},
+                  {"id":"T1","region":"ocean","class":"bounded_retry","detail":"stuck","evidence":{"transfer_id":"tx9","channel":"out:mainland","phase":"Escrowed","age_s":1200,"peer_pending_outbox":0,"hold_reason":null},"heal":null,"step":"review"}
+                ]}
+                """).RootElement.Clone();
+            return new Civ13.ServerManagement.Manager.HostReply(0, json, "", false);
+        }
+        return new Civ13.ServerManagement.Manager.HostReply(0, System.Text.Json.JsonDocument.Parse("{\"ok\":true,\"healed\":true}").RootElement.Clone(), "", false);
+    });
+    var meshCalls = new List<(string Op, JsonObject Fields)>();
+    var fakeMesh = new FakeMeshClient((op, fields) => {
+        meshCalls.Add((op, (JsonObject)(fields?.DeepClone() ?? new JsonObject())));
+        if (fields?["peer"]?.GetValue<string>() == "peer-timeout") throw new TimeoutException("timed out");
+        return new MeshReply(true, null, new JsonObject { ["ok"] = true, ["exit"] = 0, ["control_line"] = "noise\n{\"ok\":true,\"healed\":true,\"from\":\"box2\"}" }, []);
+    });
+    var mainStore = Path.Combine(Path.GetTempPath(), "stores", "mainland", "transfers.sqlite");
+    var oceanStore = Path.Combine(Path.GetTempPath(), "stores", "ocean", "transfers.sqlite");
+    var map = new MeshRegionMap("box1",
+        new Dictionary<string, string> { ["mainland"] = "box1", ["ocean"] = "box2", ["orphan"] = "box3" },
+        new Dictionary<string, string> { ["box2"] = "peer-box2" },
+        new Dictionary<string, string> { [mainStore] = "mainland", [oceanStore] = "ocean" });
+    var runner = new MeshHostRunner(fakeLocal, fakeMesh, map, MeshScopes.All);
+
+    // Local region goes straight to local runner unchanged.
+    var localHeal = await runner.Run("shard_group", ["--config", "/c.json", "heal", "--region", "mainland", "--finding", "L7"], TimeSpan.FromSeconds(10), CancellationToken.None);
+    RCheck(localHeal.Exit == 0 && localCalls.Count == 1 && meshCalls.Count == 0, "local region stays local");
+
+    // Remote region strips --config and parses verbatim control_line.
+    var remoteHeal = await runner.Run("shard_group", ["--config", "/c.json", "heal", "--region", "ocean", "--finding", "L7"], TimeSpan.FromSeconds(10), CancellationToken.None);
+    RCheck(remoteHeal.Exit == 0 && remoteHeal.Json?.GetProperty("from").GetString() == "box2", "remote control_line parsed");
+    RCheck(meshCalls.Count == 1 && meshCalls[0].Op == "bsm.invoke"
+        && meshCalls[0].Fields["peer"]!.GetValue<string>() == "peer-box2"
+        && !meshCalls[0].Fields["args"]!.AsArray().Any(x => x!.GetValue<string>() == "--config"), "remote call stripped --config");
+
+    // Remote transfer maps --store/--peer-store away to logical --peer.
+    var remoteTransfer = await runner.Run("transfer_agent", ["abort-stale", "--store", oceanStore, "--transfer", "tx9", "--min-age", "900", "--peer-store", mainStore], TimeSpan.FromSeconds(10), CancellationToken.None);
+    RCheck(remoteTransfer.Exit == 0 && meshCalls[1].Fields["region"]!.GetValue<string>() == "ocean"
+        && meshCalls[1].Fields["args"]!.AsArray().Select(x => x!.GetValue<string>()).SequenceEqual(["abort-stale", "--transfer", "tx9", "--min-age", "900", "--peer", "mainland"]),
+        "remote transfer mapped --peer-store to --peer without paths");
+
+    // Unmapped --peer-store fails closed without calling mesh or local.
+    var badPeerStore = await runner.Run("transfer_agent", ["abort-stale", "--store", oceanStore, "--transfer", "tx9", "--min-age", "900", "--peer-store", "/unknown/db"], TimeSpan.FromSeconds(10), CancellationToken.None);
+    RCheck(badPeerStore.Exit == -1 && meshCalls.Count == 2, "unmapped --peer-store fails closed");
+
+    // Unmapped remote host fails closed (never falls back to local).
+    var orphanReply = await runner.Run("shard_group", ["--config", "/c.json", "status", "--region", "orphan"], TimeSpan.FromSeconds(10), CancellationToken.None);
+    RCheck(orphanReply.Exit == -1 && orphanReply.Stderr.Contains("box3") && localCalls.Count == 1, "unmapped host fails closed");
+
+    // Forbidden action refused locally before reaching mesh.
+    var refused = await runner.InvokeRemote("peer-box2", "box2", "shard_group", "ocean", ["kill", "--region", "ocean"], TimeSpan.FromSeconds(10), confirmed: true, receiptId: "rcpt_12345678");
+    RCheck(refused.Exit == -1 && refused.Stderr.StartsWith("refused:") && meshCalls.Count == 2, "forbidden action refused before IPC");
+
+    // Timeout surfaces as TimedOut=true.
+    var timedOut = await runner.InvokeRemote("peer-timeout", "box2", "shard_group", "ocean", ["status", "--region", "ocean"], TimeSpan.FromSeconds(5));
+    RCheck(timedOut.TimedOut && timedOut.Exit == -1, "timeout propagated");
+
+    // Full ReconcileLoop tick across local + remote regions.
+    var loopDir = Path.Combine(Path.GetTempPath(), "mesh-loop-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(loopDir);
+    try {
+        localCalls.Clear(); meshCalls.Clear();
+        var paths = new Civ13.ServerManagement.Manager.HostPaths("/c.json", null, new Dictionary<string, string> { ["mainland"] = mainStore, ["ocean"] = oceanStore });
+        var loop = new Civ13.ServerManagement.Manager.ReconcileLoop(runner, new FixedTestClock(DateTimeOffset.Parse("2026-06-01T00:00:00Z")), loopDir, paths);
+        await loop.Tick(CancellationToken.None);
+        RCheck(localCalls.Any(c => c.Args.Contains("diagnose")), "ReconcileLoop ran diagnose locally");
+        RCheck(localCalls.Any(c => c.Args.Contains("heal") && c.Args.Contains("mainland")), "ReconcileLoop healed mainland locally");
+        RCheck(meshCalls.Any(c => c.Fields["region"]?.GetValue<string>() == "ocean" && c.Fields["args"]!.AsArray().Any(x => x!.GetValue<string>() == "heal")),
+            "ReconcileLoop routed ocean heal over rigmesh");
+    } finally { Directory.Delete(loopDir, true); }
+    Console.WriteLine($"Mesh host runner tests passed ({runnerAssertions} assertions).");
+}
+
+// ---- MeshActionWorker (incl. loopback RM01 broker round-trip) ----
+{
+    var workerAssertions = 0;
+    void WCheck(bool cond, string name) { workerAssertions++; if (!cond) throw new Exception("Worker failed: " + name); }
+    var paths = new Civ13.ServerManagement.Manager.HostPaths("/etc/group.json", null, new Dictionary<string, string> { ["ocean"] = "/data/ocean/transfers.sqlite" });
+    var executed = new List<(string Script, string[] Args, TimeSpan Limit)>();
+    var workerRunner = new FakeHostRunner((s, a, limit) => {
+        executed.Add((s, [.. a], limit));
+        return new Civ13.ServerManagement.Manager.HostReply(0, System.Text.Json.JsonDocument.Parse("{\"ok\":true,\"healed\":true}").RootElement.Clone(), "note", false);
+    });
+    var queue = new Queue<JsonObject>();
+    var replies = new List<JsonObject>();
+    var broker = new FakeMeshClient((op, fields) => {
+        if (op == "bsm.next") {
+            return queue.Count > 0
+                ? new MeshReply(true, null, new JsonObject { ["ok"] = true, ["request"] = queue.Dequeue() }, [])
+                : new MeshReply(true, null, new JsonObject { ["ok"] = true, ["empty"] = true }, []);
+        }
+        if (op == "bsm.reply") {
+            replies.Add((JsonObject)(fields?.DeepClone() ?? new JsonObject()));
+            return new MeshReply(true, null, new JsonObject { ["ok"] = true }, []);
+        }
+        return new MeshReply(false, "unexpected op", new JsonObject(), []);
+    });
+    var worker = new MeshActionWorker(broker, workerRunner, paths, MeshScopes.All, new HashSet<string> { "ocean" }, TimeSpan.FromMilliseconds(200));
+    WCheck((await worker.StepOnce()).Kind == MeshWorkKind.Idle, "empty queue is idle");
+
+    // Authorized heal executes with local paths and replies verbatim.
+    queue.Enqueue(new JsonObject {
+        ["request_id"] = "req-1", ["script"] = "shard_group", ["region"] = "ocean",
+        ["args"] = new JsonArray("heal", "--region", "ocean", "--finding", "L7"),
+        ["scopes"] = new JsonArray("control"), ["timeout_ms"] = 999999999,
+    });
+    var handled = await worker.StepOnce();
+    WCheck(handled is { Kind: MeshWorkKind.Handled, Exit: 0 } && executed.Count == 1
+        && executed[0].Args.SequenceEqual(["--config", "/etc/group.json", "heal", "--region", "ocean", "--finding", "L7"])
+        && executed[0].Limit == Civ13.ServerManagement.Manager.Limits.For("heal"), "authorized heal executed with clamped timeout");
+    WCheck(replies[0]["control_line"]!.GetValue<string>() == "{\"ok\":true,\"healed\":true}" && replies[0]["ok"]!.GetValue<bool>(), "reply carries verbatim control_line");
+
+    // Missing scope, forbidden verb, and non-owned region are refused without running runner.
+    queue.Enqueue(new JsonObject {
+        ["request_id"] = "req-2", ["script"] = "shard_group", ["region"] = "ocean",
+        ["args"] = new JsonArray("heal", "--region", "ocean", "--finding", "L7"),
+    });
+    queue.Enqueue(new JsonObject {
+        ["request_id"] = "req-3", ["script"] = "shard_group", ["region"] = "ocean",
+        ["args"] = new JsonArray("kill", "--region", "ocean"),
+        ["scopes"] = new JsonArray("observe", "lifecycle", "control"), ["confirmed"] = true, ["receipt_id"] = "rcpt_12345678",
+    });
+    queue.Enqueue(new JsonObject {
+        ["request_id"] = "req-4", ["script"] = "shard_group", ["region"] = "mainland",
+        ["args"] = new JsonArray("status", "--region", "mainland"),
+        ["scopes"] = new JsonArray("observe"),
+    });
+    WCheck((await worker.StepOnce()).Kind == MeshWorkKind.Refused, "missing scopes fails closed");
+    WCheck((await worker.StepOnce()).Kind == MeshWorkKind.Refused, "kill refused on receiver");
+    WCheck((await worker.StepOnce()).Kind == MeshWorkKind.Refused, "non-owned region refused on receiver");
+    WCheck(executed.Count == 1 && replies.Count == 4 && replies[1..].All(r => !r["ok"]!.GetValue<bool>()), "refusals never invoked runner");
+
+    // Loopback TCP RM01 broker round-trip.
+    var brokerListener = new TcpListener(IPAddress.Loopback, 0);
+    brokerListener.Start();
+    var brokerPort = ((IPEndPoint)brokerListener.LocalEndpoint).Port;
+    var brokerToken = new string('e', 64);
+    JsonObject? receivedReply = null;
+    var brokerTask = Task.Run(async () => {
+        for (var i = 0; i < 2; i++) {
+            using var conn = await brokerListener.AcceptTcpClientAsync();
+            var stream = conn.GetStream();
+            var buf = new MemoryStream();
+            var chunk = new byte[4096];
+            Rm01Frame? req = null;
+            while (req == null) {
+                var n = await stream.ReadAsync(chunk);
+                if (n == 0) break;
+                buf.Write(chunk, 0, n);
+                req = Rm01.TryDecode(buf.ToArray(), out _);
+            }
+            if (req == null) continue;
+            var op = req.Header["op"]!.GetValue<string>();
+            if (op == "bsm.next") {
+                var payload = new JsonObject {
+                    ["ok"] = true,
+                    ["request"] = new JsonObject {
+                        ["request_id"] = "tcp-1", ["script"] = "shard_group", ["region"] = "ocean",
+                        ["args"] = new JsonArray("status", "--region", "ocean"),
+                        ["scopes"] = new JsonArray("observe"),
+                    },
+                };
+                await stream.WriteAsync(Rm01.Encode(payload));
+            } else if (op == "bsm.reply") {
+                receivedReply = req.Header;
+                await stream.WriteAsync(Rm01.Encode(new JsonObject { ["ok"] = true }));
+            }
+        }
+    });
+    var tcpWorker = new MeshActionWorker(new MeshClient(brokerPort, brokerToken, TimeSpan.FromSeconds(5)), workerRunner, paths, MeshScopes.All, new HashSet<string> { "ocean" }, TimeSpan.FromMilliseconds(200));
+    var tcpOutcome = await tcpWorker.StepOnce();
+    await brokerTask;
+    brokerListener.Stop();
+    WCheck(tcpOutcome.Kind == MeshWorkKind.Handled && receivedReply?["request_id"]?.GetValue<string>() == "tcp-1" && receivedReply["ok"]!.GetValue<bool>(), "TCP RM01 broker round-trip succeeded");
+    Console.WriteLine($"Mesh action worker tests passed ({workerAssertions} assertions).");
+}
+
+// ---- RegionPlacement ----
+{
+    var placeAssertions = 0;
+    void LCheck(bool cond, string name) { placeAssertions++; if (!cond) throw new Exception("Placement failed: " + name); }
+    var now = DateTimeOffset.Parse("2026-06-01T12:00:00Z");
+    var hosts = new[] {
+        new MeshHostMetrics("box1", true, true, true, 2, 1024, 10000, new HashSet<int> { 1714 }),
+        new MeshHostMetrics("box2", true, false, false, 8, 8192, 60000, new HashSet<int> { 1720 }),
+        new MeshHostMetrics("box3", true, false, false, 8, 8192, 60000, new HashSet<int> { 1730 }),
+        new MeshHostMetrics("down", false, false, true, 16, 16384, 100000, new HashSet<int>()),
+    };
+    var empty = new RegionDemand("ocean", "box1", 0, 1, 512, 2000, [1730]);
+    var proposal = RegionPlacement.Evaluate(empty, hosts, [empty], now);
+    LCheck(proposal is { Verdict: PlacementVerdict.Benefits, ToHostId: "box2", OperatorApprovalRequired: true } && RegionPlacement.VerdictName(proposal.Verdict) == "benefits",
+        "benefits proposal picks box2 (box3 collides on port 1730)");
+    LCheck(RegionPlacement.Evaluate(empty with { CurrentHostId = "down" }, hosts, [empty], now).Verdict == PlacementVerdict.Unknown, "offline host => unknown");
+    LCheck(RegionPlacement.Evaluate(empty with { Players = null }, hosts, [empty], now).Verdict == PlacementVerdict.Unknown, "missing players => unknown");
+    LCheck(RegionPlacement.Evaluate(empty with { Players = 2 }, hosts, [empty], now).Verdict == PlacementVerdict.DoesNotBenefit, "players online => stay");
+    LCheck(RegionPlacement.Evaluate(empty with { IsSingleton = true }, hosts, [empty], now).Verdict == PlacementVerdict.DoesNotBenefit, "singleton => stay");
+    LCheck(RegionPlacement.Evaluate(empty with { IsGateway = true }, hosts, [empty], now).Verdict == PlacementVerdict.DoesNotBenefit, "gateway requires relay on target");
+    LCheck(RegionPlacement.Evaluate(empty with { LastMovedAt = now - TimeSpan.FromMinutes(10) }, hosts, [empty], now).Verdict == PlacementVerdict.DoesNotBenefit, "cooldown => stay");
+    var pairA = empty with { SharedFileGroup = "shared-prefs" };
+    var pairB = empty with { RegionId = "desert", SharedFileGroup = "shared-prefs", RequiredPorts = [1740] };
+    LCheck(RegionPlacement.Evaluate(pairA, hosts, [pairA, pairB], now).Verdict == PlacementVerdict.DoesNotBenefit, "shared-file group => stay");
+    var strict = new PlacementPolicy(MinScoreImprovement: 0.99);
+    LCheck(RegionPlacement.Evaluate(empty, hosts, [empty], now, strict).Verdict == PlacementVerdict.DoesNotBenefit, "hysteresis blocks small delta");
+    var tied = empty with { RequiredPorts = [1799] };
+    LCheck(RegionPlacement.Evaluate(tied, hosts, [tied], now).ToHostId == "box2", "deterministic tie-break picks box2 over box3");
+    var planned = RegionPlacement.Plan([pairB, empty], hosts, now);
+    LCheck(planned.Select(p => p.RegionId).SequenceEqual(["desert", "ocean"]), "Plan returns deterministic sorted order");
+    Console.WriteLine($"Region placement tests passed ({placeAssertions} assertions).");
+}
+
 // ---- Optional live E2E against a running bsm-mesh node ----
 var e2eState = Environment.GetEnvironmentVariable("MESH_E2E_STATE");
 if (!string.IsNullOrWhiteSpace(e2eState)) {
@@ -180,4 +454,19 @@ if (!string.IsNullOrWhiteSpace(e2eState)) {
         CheckE2e(liveShutdown.Ok, "e2e shutdown ok");
     }
     Console.WriteLine($"Mesh E2E tests passed ({e2eAssertions} assertions).");
+}
+
+sealed class FakeHostRunner(Func<string, IReadOnlyList<string>, TimeSpan, Civ13.ServerManagement.Manager.HostReply> handler) : Civ13.ServerManagement.Manager.IHostRunner {
+    public Task<Civ13.ServerManagement.Manager.HostReply> Run(string script, IReadOnlyList<string> args, TimeSpan limit, CancellationToken ct) =>
+        Task.FromResult(handler(script, args, limit));
+}
+
+sealed class FakeMeshClient(Func<string, JsonObject?, MeshReply> handler) : IMeshClient {
+    public Task<MeshReply> Request(string op, JsonObject? fields = null, byte[]? payload = null, CancellationToken ct = default) =>
+        Task.FromResult(handler(op, fields));
+}
+
+sealed class FixedTestClock(DateTimeOffset now) : Civ13.ServerManagement.Manager.IClock {
+    public DateTimeOffset Now => now;
+    public Task Delay(TimeSpan span, CancellationToken ct) => Task.CompletedTask;
 }
