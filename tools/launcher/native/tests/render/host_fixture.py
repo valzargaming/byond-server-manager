@@ -86,6 +86,41 @@ STATION = {'port': 1901, 'name': 'Extended Station', 'kind': 'STATION', 'state':
            'operation': {'action': 'start', 'phase': 'done', 'error': None}, 'stage': {'phase': 'current'}}
 
 
+
+def game(gid, name, about, state, enabled, port=None, players=None, problem=None, worlds=(), config=None, kind='server', set_up=True):
+    return {'id': gid, 'name': name, 'about': about, 'kind': kind, 'enabled': enabled, 'set_up': set_up, 'state': state, 'port': port,
+            'players': players, 'problem': problem, 'worlds': list(worlds), 'config': config}
+
+
+def world(rid, name, port, state, players=None, front=True, busy=False, action='start', error=None):
+    return {'id': rid, 'name': name, 'port': port, 'front': front, 'state': state, 'busy': busy, 'action': action, 'phase': 'done',
+            'players': players, 'error': error}
+
+
+# What host_games.py answers for the Games tab, with a game in each state.
+def games(folder):
+    return [
+        game('main-world', 'Main world', 'The world the Host server tab runs. Start, stop and update it there.', 'main', True, 1714,
+             config=str(folder / 'earth.json'), kind='main'),
+        game('tdm', 'Civ13 Barracks and Battle', 'Team battles, with a Barracks to practise and wait in.', 'running', True, 1961, 14,
+             worlds=[world('barracks', 'Barracks', 1961, 'awake', 4), world('battle', 'Battle', 1962, 'awake', 10, False)],
+             config=str(folder / 'tdm.json')),
+        game('pocket-stronghold', 'Pocket Stronghold 13', 'The dwarf fortress game with everybody in one world, round after round.',
+             'starting', True, 1981, worlds=[world('stronghold', 'Pocket Stronghold 13', 1981, 'stopped', busy=True)],
+             config=str(folder / 'pocket-stronghold.json')),
+        game('fortress', 'Fortress Mode', 'Pocket Stronghold with a lobby, where every party has a fortress of its own that is saved.',
+             'stopped', True, 2001, problem='Fortress Lobby: compile failed: the build step could not fetch its packages',
+             worlds=[world('lobby', 'Fortress Lobby', 2001, 'stopped'), world('fort1', 'Fortress 1', 2002, 'stopped', front=False),
+                     world('fort2', 'Fortress 2', 2003, 'stopped', front=False)], config=str(folder / 'fortress.json')),
+        game('hotel', 'Hotel Delphine', 'A hotel to meet and dance in, on the Civ13 page inside Discord.', 'off', False, kind='page', set_up=False),
+        game('deep-crew', 'Deep Crew', 'A crew takes a submarine out on jobs, round after round.', 'not_set_up', False, set_up=False),
+        game('outbreak', 'Outbreak', 'Survival among the dead, in a county that remembers what happened in it.', 'off', False, 1921,
+             worlds=[world('outbreak', 'Outbreak', 1921, 'stopped', action='stop')], config=str(folder / 'outbreak.json')),
+        game('station', 'Extended Station', 'The space station, kept for good.', 'running', True, 1901, 3,
+             worlds=[world('station', 'Extended Station', 1901, 'awake', 3)], config=str(folder / 'station.json')),
+    ]
+
+
 def check(component, behind, running=False):
     reason = None if behind and not running else ('stop the server before updating' if behind else 'up to date')
     return {'component': component, 'current': OLD if behind else NEW, 'available': NEW, 'behind': behind,
@@ -111,6 +146,8 @@ def answer(role, action, config=''):
                 'gaia': {'running': True, 'pid': 4312, 'wanted': True, 'enabled': True, 'heartbeat_age_seconds': 1},
                 'railyard': {'running': True, 'pid': 4980, 'wanted': True, 'enabled': True, 'heartbeat_age_seconds': 2},
                 'barren': {'running': False, 'pid': None, 'wanted': False, 'enabled': False}}}
+        if action == 'games':
+            return {'games': games(Path(config).parent)}
         if action == 'transfer-agents-status':
             regions = {}
             for rid, name, port, travel, entry, _ in REGIONS:
@@ -140,7 +177,7 @@ def answer(role, action, config=''):
 
 def stub(argv):
     role = Path(argv[0]).name
-    action = next((word for word in argv[1:] if word in ('status', 'check-update', 'help-status', 'transfer-agents-status')), None)
+    action = next((word for word in argv[1:] if word in ('status', 'check-update', 'help-status', 'transfer-agents-status', 'games')), None)
     config = argv[argv.index('--config') + 1] if '--config' in argv[:-1] else ''
     result = answer(role, action, config)
     if result is None:
