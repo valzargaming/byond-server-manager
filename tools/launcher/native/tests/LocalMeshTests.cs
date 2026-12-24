@@ -143,7 +143,127 @@ static class LocalMeshTests {
         var gone = await LocalMesh.WaitReady(state, () => false, TimeSpan.FromSeconds(5));
         Require(!gone.Running && gone.Summary.Contains("stopped while starting"), "ready wait stops when the node exits");
 
-        Console.WriteLine($"PASS local mesh: {assertions} assertions; host.json mesh, PHP choice, serve argv, loopback status/doctor/shutdown.");
+        // ---- MeshServeCommand ----
+        Require(MeshServeCommand.Parse(["--mesh-serve", "--once", "--read-only", "--root", launcher]) == (true, launcher, true), "mesh-serve parse");
+        var parseRejected = false;
+        try { MeshServeCommand.Parse(["--mesh-serve", "--once", "--once"]); } catch (ArgumentException) { parseRejected = true; }
+        Require(parseRejected, "mesh-serve rejects repeated --once");
+        var badRootRejected = false;
+        try { MeshServeCommand.Parse(["--mesh-serve", "--root", "relative"]); } catch (ArgumentException) { badRootRejected = true; }
+        Require(badRootRejected, "mesh-serve rejects relative --root");
+
+        // Multi-host LocalRegions selection.
+        var groupPath = Path.Combine(dir, "group.json");
+        File.WriteAllText(groupPath, JsonSerializer.Serialize(new {
+            group = "g", root = Path.Combine(dir, "group-root"), host_id = "box2",
+            hosts = new Dictionary<string, object> { ["box1"] = new { primary = true }, ["box2"] = new { } },
+            regions = new object[] {
+                new { id = "mainland" },
+                new { id = "ocean", host = "box2" },
+                new { id = "desert", host = "box1" },
+            },
+        }));
+        var box2Regions = MeshServeCommand.LocalRegions(groupPath)!;
+        Require(box2Regions.SetEquals(["ocean"]), "box2 owns only ocean: " + string.Join(",", box2Regions));
+        File.WriteAllText(groupPath, JsonSerializer.Serialize(new {
+            group = "g", root = Path.Combine(dir, "group-root"),
+            regions = new object[] { new { id = "mainland" }, new { id = "ocean" } },
+        }));
+        Require(MeshServeCommand.LocalRegions(groupPath)!.SetEquals(["mainland", "ocean"]), "single-host owns all regions");
+
+        // Exit 2 when host.json has no control.group or mesh is disabled.
+        using (var output = new StringWriter())
+            Require(await MeshServeCommand.Run(["--mesh-serve", "--once", "--root", launcher], output, CancellationToken.None) == 2, "mesh-serve without control.group exits 2");
+
+        var repo = Path.Combine(dir, "repo");
+        Directory.CreateDirectory(Path.Combine(repo, "scripts", "gaia-host"));
+        Directory.CreateDirectory(Path.Combine(repo, "scripts", "shard-group"));
+        Directory.CreateDirectory(Path.Combine(repo, "scripts", "windows", "host"));
+        File.WriteAllText(Path.Combine(repo, "scripts", "gaia-host", "gaia_host.py"), "");
+        File.WriteAllText(Path.Combine(repo, "scripts", "shard-group", "shard_group.py"), "");
+        File.WriteAllText(Path.Combine(repo, "scripts", "windows", "host", "deploy.bat"), "");
+        File.WriteAllText(Path.Combine(repo, "scripts", "windows", "host", "restart-host.bat"), "");
+        var serverConfig = Path.Combine(dir, "server.json");
+        File.WriteAllText(serverConfig, "{}");
+        Write(new {
+            schema = 1, game_directory = game, world = "civ13.dmb", port = 1714,
+            control = new { python = php, script = Path.Combine(repo, "scripts", "gaia-host", "gaia_host.py"), config = serverConfig, group = groupPath },
+            mesh = new { enabled = false, root = node },
+        });
+        using (var output = new StringWriter())
+            Require(await MeshServeCommand.Run(["--mesh-serve", "--once", "--root", launcher], output, CancellationToken.None) == 2, "mesh-serve with mesh disabled exits 2");
+
+        Write(new {
+            schema = 1, game_directory = game, world = "civ13.dmb", port = 1714,
+            control = new { python = php, script = Path.Combine(repo, "scripts", "gaia-host", "gaia_host.py"), config = serverConfig, group = groupPath },
+            mesh = new { enabled = true, root = node, php },
+        });
+        using (var output = new StringWriter())
+            Require(await MeshServeCommand.Run(["--mesh-serve", "--once", "--root", launcher], output, CancellationToken.None, _ => null) == 3, "mesh-serve with no node exits 3");
+
+        // Exit 0 --once with fake loopback broker: authorized status executes; desktop-only kill is refused.
+        var serveListener = new TcpListener(IPAddress.Loopback, 0);
+        serveListener.Start();
+        var servePort = ((IPEndPoint)serveListener.LocalEndpoint).Port;
+        var serveToken = new string('f', 64);
+        var queued = new Queue<JsonObject>(new[] {
+            new JsonObject {
+                ["request_id"] = "s-1", ["script"] = "shard_group", ["region"] = "ocean",
+                ["args"] = new JsonArray("status", "--region", "ocean"), ["scopes"] = new JsonArray("observe"),
+            },
+            new JsonObject {
+                ["request_id"] = "s-2", ["script"] = "shard_group", ["region"] = "ocean",
+                ["args"] = new JsonArray("kill", "--region", "ocean"),
+                ["scopes"] = new JsonArray("observe", "lifecycle", "control"), ["confirmed"] = true, ["receipt_id"] = "rcpt_12345678",
+            },
+        });
+        var serveReplies = new List<JsonObject>();
+        var serveTask = Task.Run(async () => {
+            for (var i = 0; i < 4; i++) {
+                using var conn = await serveListener.AcceptTcpClientAsync();
+                var stream = conn.GetStream();
+                var buffer = new MemoryStream();
+                var chunk = new byte[4096];
+                Rm01Frame? req = null;
+                while (req == null) {
+                    var n = await stream.ReadAsync(chunk);
+                    if (n == 0) break;
+                    buffer.Write(chunk, 0, n);
+                    req = Rm01.TryDecode(buffer.ToArray(), out _);
+                }
+                if (req == null) continue;
+                var op = req.Header["op"]!.GetValue<string>();
+                if (op == "bsm.next") {
+                    await stream.WriteAsync(Rm01.Encode(new JsonObject { ["ok"] = true, ["request"] = queued.Dequeue() }));
+                } else if (op == "bsm.reply") {
+                    lock (serveReplies) serveReplies.Add(req.Header);
+                    await stream.WriteAsync(Rm01.Encode(new JsonObject { ["ok"] = true }));
+                }
+            }
+        });
+        var ran = 0;
+        var fakeRunner = new ServeFakeRunner(() => { ran++; return "{\"ok\":true,\"state\":\"awake\"}"; });
+        using (var output = new StringWriter()) {
+            var code = await MeshServeCommand.Run(["--mesh-serve", "--once", "--root", launcher], output, CancellationToken.None,
+                _ => new MeshClient(servePort, serveToken, TimeSpan.FromSeconds(5)), _ => fakeRunner, TimeSpan.FromMilliseconds(200));
+            Require(code == 0 && output.ToString().Contains("handled s-1"), "mesh-serve handled authorized op: " + output);
+        }
+        using (var output = new StringWriter()) {
+            var code = await MeshServeCommand.Run(["--mesh-serve", "--once", "--root", launcher], output, CancellationToken.None,
+                _ => new MeshClient(servePort, serveToken, TimeSpan.FromSeconds(5)), _ => fakeRunner, TimeSpan.FromMilliseconds(200));
+            Require(code == 0 && output.ToString().Contains("refused s-2"), "mesh-serve refused desktop-only op: " + output);
+        }
+        await serveTask;
+        serveListener.Stop();
+        Require(ran == 1 && serveReplies.Count == 2 && serveReplies[0]["ok"]!.GetValue<bool>() && !serveReplies[1]["ok"]!.GetValue<bool>(),
+            "mesh-serve executed only authorized action and replied to both");
+
+        Console.WriteLine($"PASS local mesh: {assertions} assertions; host.json mesh, PHP choice, serve argv, loopback status/doctor/shutdown, --mesh-serve.");
         return assertions;
+    }
+
+    private sealed class ServeFakeRunner(Func<string> json) : Civ13.ServerManagement.Manager.IHostRunner {
+        public Task<Civ13.ServerManagement.Manager.HostReply> Run(string script, IReadOnlyList<string> args, TimeSpan limit, CancellationToken ct) =>
+            Task.FromResult(new Civ13.ServerManagement.Manager.HostReply(0, JsonDocument.Parse(json()).RootElement.Clone(), "", false));
     }
 }

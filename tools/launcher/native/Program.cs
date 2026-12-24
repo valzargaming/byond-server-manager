@@ -33,6 +33,8 @@ public static class Program {
         output.WriteLine("  --web-panel [--pair | --devices | --revoke <id>] [--root <absolute folder>]");
         output.WriteLine("      Run the phone control panel on the home network without the window (needs web-panel.json), or pair and manage phones.");
         output.WriteLine("      Safe fixes run by themselves; anything that could lose player data waits for you in the launcher.");
+        output.WriteLine("  --mesh-serve [--once] [--read-only] [--root <absolute folder>]");
+        output.WriteLine("      Execute authorized remote rigmesh actions for host.json's region group without the window.");
         output.WriteLine("  --render-tabs <launcher data folder> <output folder>");
         output.WriteLine("      Draw the hosting tabs to PNG files for review, from that folder's host.json. Starts nothing.");
         output.WriteLine("Run without options for the normal launcher. The launcher is optional for BYOND gameplay.");
@@ -97,6 +99,14 @@ public static class Program {
                 ConsoleCancelEventHandler cancel = (_, e) => { e.Cancel = true; stop.Cancel(); };
                 Console.CancelKeyPress += cancel;
                 try { return await WebPanel.PanelCommand.Run(args, Console.Out, stop.Token); }
+                finally { Console.CancelKeyPress -= cancel; }
+            }
+            // The headless mesh worker polls local loopback IPC and runs host scripts without WinForms or WMI.
+            if (args.Length > 0 && args[0] == MeshServeCommand.Option) {
+                using var stop = new CancellationTokenSource();
+                ConsoleCancelEventHandler cancel = (_, e) => { e.Cancel = true; stop.Cancel(); };
+                Console.CancelKeyPress += cancel;
+                try { return await MeshServeCommand.Run(args, Console.Out, stop.Token); }
                 finally { Console.CancelKeyPress -= cancel; }
             }
             if (!OperatingSystem.IsWindows() || !Environment.Is64BitOperatingSystem)
@@ -214,7 +224,7 @@ public static class Program {
             }
         } catch (Exception e) {
             Console.Error.WriteLine("Civ13: " + e.Message);
-            if (!(args.Length > 0 && args[0] is "--apply-update" or ManageCommand.Option or WebPanel.PanelCommand.Option or BotCommand.Option or WmiHealth.Option or MidiKeyboard.Option) && !Console.IsInputRedirected) { Console.WriteLine("Press Enter to close."); Console.ReadLine(); }
+            if (!(args.Length > 0 && args[0] is "--apply-update" or ManageCommand.Option or WebPanel.PanelCommand.Option or MeshServeCommand.Option or BotCommand.Option or WmiHealth.Option or MidiKeyboard.Option) && !Console.IsInputRedirected) { Console.WriteLine("Press Enter to close."); Console.ReadLine(); }
             return 1;
         }
     }

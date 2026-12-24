@@ -9,8 +9,8 @@ The earlier history of these files stays in Civ13/Civ13.
 
 | Path | What |
 | --- | --- |
-| `tools/launcher/` | The launcher (`native/` is the Windows app) |
-| `tools/server-management/` | Manager library, RM01 loopback `Mesh` client, transfer contract, tests |
+| `tools/launcher/` | The launcher (`native/` is the Windows app, plus cross-OS `--manage`, `--web-panel` and `--mesh-serve`) |
+| `tools/server-management/` | Manager library, `Mesh` remote-control core (`IMeshClient`, `MeshActionPolicy`, `MeshHostRunner`, `MeshActionWorker`, `RegionPlacement`), transfer contract, tests |
 | `tools/manager-log-tests/` | Manager log fixture used by the launcher tests |
 | `tools/byond/version.json` | BYOND pin embedded in the launcher (copy of Civ13's) |
 | `.github/workflows/` | Launcher build, draft, release and server-management CI |

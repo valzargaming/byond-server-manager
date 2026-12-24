@@ -246,6 +246,15 @@ networking off. It starts when the window opens if enabled (never during
 `--render-tabs`) and stops when the launcher closes. **Start**, **Stop**,
 **Refresh** and **Doctor** inspect and control that local sidecar only.
 
+`Civ13.exe --mesh-serve [--once] [--read-only] [--root <absolute folder>]` runs
+the headless remote-action worker on Linux or Windows (before the Windows-only
+platform check, like `--manage` and `--web-panel`). It polls `bsm.next` over
+loopback IPC, independently enforces `MeshActionPolicy` and local region
+ownership, executes authorized actions through `LocalHostRunner`, and replies
+over `bsm.reply`. Multi-host `status` entries with `"state": "remote"` and an
+optional `"host"` id appear as **Remote** on the region board and phone panel
+instead of an unknown-state error; single-host status output is unchanged.
+
 ### Games tab
 
 When `control.group` is set the window adds a **Games** tab: every standalone game this host can run beside its main
