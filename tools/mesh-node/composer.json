@@ -12,7 +12,8 @@
         { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-hardware" },
         { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-transport" },
         { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-discord" },
-        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-bench" }
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-bench" },
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-vgpu" }
     ],
     "require": {
         "php": "^8.6",
