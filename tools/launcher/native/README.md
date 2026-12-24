@@ -260,10 +260,14 @@ instead of an unknown-state error; single-host status output is unchanged.
 
 `Civ13.exe --mesh status|doctor|peers|tunnels|pair-begin|pair-accept|revoke|estop`
 inspects and manages the local rigmesh node over loopback IPC (and prints planned
-loopback tunnels offline when run as `--mesh tunnels` without `--sync`). When a
-group config declares remote regions and the local rigmesh node is running,
-`ManagerSession` automatically routes remote region actions over `MeshHostRunner`;
-single-host groups never wrap `LocalHostRunner`.
+loopback tunnels offline when run as `--mesh tunnels` without `--sync`). The
+**Mesh** tab exposes the same pairing (single-use tokens, never logged or saved),
+peer revocation, **Sync tunnels**, and **Emergency stop** controls alongside
+the offline planned tunnel list and advisory `RegionPlacement` preview (every
+move proposal requires operator approval). When a group config declares remote
+regions and the local rigmesh node is running, `ManagerSession` automatically
+routes remote region actions over `MeshHostRunner`; single-host groups never
+wrap `LocalHostRunner`.
 
 ### Games tab
 
