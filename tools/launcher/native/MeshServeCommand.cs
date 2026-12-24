@@ -34,51 +34,10 @@ public static class MeshServeCommand {
     // none could be read).
     public static IReadOnlySet<string>? LocalRegions(string groupConfigPath) {
         try {
-            using var doc = JsonDocument.Parse(File.ReadAllText(groupConfigPath));
-            var root = doc.RootElement;
-            if (root.ValueKind != JsonValueKind.Object
-                    || !root.TryGetProperty("regions", out var regions)
-                    || regions.ValueKind != JsonValueKind.Array) return null;
-
-            string? hostId = Str(root, "host_id") ?? Environment.GetEnvironmentVariable("CIV13_HOST_ID");
-            if (string.IsNullOrWhiteSpace(hostId)) hostId = null;
-
-            string? primaryHost = null;
-            if (root.TryGetProperty("hosts", out var hosts) && hosts.ValueKind == JsonValueKind.Object) {
-                foreach (var entry in hosts.EnumerateObject()) {
-                    if (entry.Value.ValueKind == JsonValueKind.Object
-                            && entry.Value.TryGetProperty("primary", out var p)
-                            && p.ValueKind == JsonValueKind.True) {
-                        primaryHost = entry.Name;
-                        break;
-                    }
-                }
-            }
-
-            var all = new List<(string Id, string? Host)>();
-            var anyRegionHost = false;
-            foreach (var region in regions.EnumerateArray()) {
-                if (region.ValueKind != JsonValueKind.Object) continue;
-                var id = Str(region, "id");
-                if (id == null || !MeshActionPolicy.RegionId.IsMatch(id)) continue;
-                var owner = Str(region, "host");
-                if (owner != null) anyRegionHost = true;
-                all.Add((id, owner));
-            }
-            if (all.Count == 0) return null;
-
-            var owned = new HashSet<string>(StringComparer.Ordinal);
-            if (hostId != null && anyRegionHost) {
-                var isPrimary = primaryHost != null && string.Equals(hostId, primaryHost, StringComparison.Ordinal);
-                foreach (var (id, owner) in all) {
-                    if (owner != null ? string.Equals(owner, hostId, StringComparison.Ordinal) : isPrimary)
-                        owned.Add(id);
-                }
-            } else {
-                foreach (var (id, _) in all) owned.Add(id);
-            }
-            return owned;
-        } catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) {
+            var topology = MeshConfig.ReadGroupFile(groupConfigPath);
+            if (topology.Regions.Count == 0) return null;
+            return topology.LocalRegionIds();
+        } catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException) {
             return null;
         }
     }
@@ -146,7 +105,4 @@ public static class MeshServeCommand {
         }
         return 0;
     }
-
-    private static string? Str(JsonElement obj, string name) =>
-        obj.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String && value.GetString() is { Length: > 0 } text ? text : null;
 }

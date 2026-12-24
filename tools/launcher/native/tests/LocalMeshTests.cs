@@ -318,7 +318,123 @@ static class LocalMeshTests {
         Require(ensureFail is { Chosen: null, Downloaded: true } && ensureFail.Tried.Last().Problem!.Contains("sodium"),
             "unsuitable downloaded PHP reported cleanly");
 
-        Console.WriteLine($"PASS local mesh: {assertions} assertions; host.json mesh, PHP choice, serve argv, loopback status/doctor/shutdown, --mesh-serve, portable PHP fallback.");
+        // ---- MeshCommand (--mesh CLI) ----
+        Require(MeshCommand.Parse(["--mesh", "status", "--root", launcher]) is { Action: "status", Root: var mr } && mr == launcher, "mesh status parse");
+        Require(MeshCommand.Parse(["--mesh", "pair-begin"]).Scopes.SequenceEqual([MeshScopes.Observe]), "pair-begin defaults to least-privilege observe");
+        Require(MeshCommand.Parse(["--mesh", "pair-begin", "--scopes", "observe,control", "--ttl", "120"]) is { Scopes: ["observe", "control"], TtlSeconds: 120 }, "pair-begin scopes and ttl");
+        Require(MeshCommand.Parse(["--mesh", "pair-accept", "tok-1", "--address", "10.0.0.2:7777", "--scopes", "observe"]) is { Target: "tok-1", Address: "10.0.0.2:7777" }, "pair-accept parse");
+        Require(MeshCommand.Parse(["--mesh", "revoke", "peer-box2"]).Target == "peer-box2", "revoke parse");
+        Require(MeshCommand.Parse(["--mesh", "estop", "--reason", "test"]).Reason == "test", "estop parse");
+        Require(MeshCommand.Parse(["--mesh", "tunnels", "--sync"]).Sync, "tunnels --sync parse");
+        foreach (var badArgs in new[] {
+            new[] { "--mesh" },
+            new[] { "--mesh", "bogus" },
+            new[] { "--mesh", "pair-accept" },
+            new[] { "--mesh", "revoke", "../bad" },
+            new[] { "--mesh", "pair-begin", "--scopes", "admin" },
+            new[] { "--mesh", "status", "--sync" },
+        }) {
+            var bad = false;
+            try { MeshCommand.Parse(badArgs); } catch (ArgumentException) { bad = true; }
+            Require(bad, "mesh parse rejected: " + string.Join(" ", badArgs));
+        }
+
+        // Offline planned tunnels (no node needed).
+        var singleGroup = Path.Combine(dir, "single-group.json");
+        File.WriteAllText(singleGroup, JsonSerializer.Serialize(new {
+            group = "g", root = Path.Combine(dir, "single-root"),
+            regions = new[] { new { id = "mainland", port = 1714 } },
+        }));
+        Write(new {
+            schema = 1, game_directory = game, world = "civ13.dmb", port = 1714,
+            control = new { python = php, script = Path.Combine(repo, "scripts", "gaia-host", "gaia_host.py"), config = serverConfig, group = singleGroup },
+            mesh = new { enabled = true, root = node, php },
+        });
+        using (var output = new StringWriter())
+            Require(await MeshCommand.Run(["--mesh", "tunnels", "--root", launcher], output, CancellationToken.None) == 0
+                && output.ToString().Contains("No remote tunnels needed"), "single-host tunnels output: " + output);
+
+        var multiGroup = Path.Combine(dir, "multi-group.json");
+        File.WriteAllText(multiGroup, JsonSerializer.Serialize(new {
+            group = "g", root = Path.Combine(dir, "multi-root"), host_id = "box1",
+            hosts = new Dictionary<string, object> {
+                ["box1"] = new { primary = true },
+                ["box2"] = new { peer_id = "peer-box2", doorman_port = 1701 },
+            },
+            regions = new object[] {
+                new { id = "mainland", port = 1714, transfer_port = 1814 },
+                new { id = "ocean", host = "box2", port = 1720, transfer_port = 1820 },
+            },
+        }));
+        Write(new {
+            schema = 1, game_directory = game, world = "civ13.dmb", port = 1714,
+            control = new { python = php, script = Path.Combine(repo, "scripts", "gaia-host", "gaia_host.py"), config = serverConfig, group = multiGroup },
+            mesh = new { enabled = true, root = node, php },
+        });
+        using (var output = new StringWriter())
+            Require(await MeshCommand.Run(["--mesh", "tunnels", "--root", launcher], output, CancellationToken.None) == 0
+                && output.ToString().Contains("Planned loopback tunnels (3):") && output.ToString().Contains("127.0.0.1:1720"),
+                "multi-host planned tunnels output: " + output);
+
+        using (var output = new StringWriter())
+            Require(await MeshCommand.Run(["--mesh", "status", "--root", launcher], output, CancellationToken.None, _ => null) == 3,
+                "mesh status exits 3 when no node runs");
+
+        // Live fake loopback RM01 broker exercising status, peers, pair-begin, pair-accept, revoke, estop, tunnels --sync.
+        var cliListener = new TcpListener(IPAddress.Loopback, 0);
+        cliListener.Start();
+        var cliPort = ((IPEndPoint)cliListener.LocalEndpoint).Port;
+        var cliToken = new string('9', 64);
+        var cliOps = new List<string>();
+        var cliTask = Task.Run(async () => {
+            for (var i = 0; i < 7; i++) {
+                using var conn = await cliListener.AcceptTcpClientAsync();
+                var stream = conn.GetStream();
+                var buf = new MemoryStream();
+                var chunk = new byte[4096];
+                Rm01Frame? req = null;
+                while (req == null) {
+                    var n = await stream.ReadAsync(chunk);
+                    if (n == 0) break;
+                    buf.Write(chunk, 0, n);
+                    req = Rm01.TryDecode(buf.ToArray(), out _);
+                }
+                if (req == null) continue;
+                var op = req.Header["op"]!.GetValue<string>();
+                lock (cliOps) cliOps.Add(op);
+                JsonObject reply = op switch {
+                    "bsm.hello" => new JsonObject { ["ok"] = true, ["version"] = "0.1.0" },
+                    "bsm.peers" => new JsonObject { ["ok"] = true, ["peers"] = new JsonArray(new JsonObject { ["peer_id"] = "peer-box2", ["connected"] = true, ["scopes"] = new JsonArray("observe") }) },
+                    "bsm.pair.begin" => new JsonObject { ["ok"] = true, ["token"] = "tok-xyz", ["scopes"] = new JsonArray("observe") },
+                    "bsm.pair.accept" => new JsonObject { ["ok"] = true },
+                    "bsm.revoke" => new JsonObject { ["ok"] = true },
+                    "bsm.estop" => new JsonObject { ["ok"] = true },
+                    "bsm.tunnels" => new JsonObject { ["ok"] = true, ["tunnels"] = new JsonArray(new JsonObject { ["purpose"] = "game", ["region"] = "ocean", ["peer_id"] = "peer-box2", ["local_port"] = 1720, ["remote_port"] = 1720, ["active"] = true }) },
+                    _ => new JsonObject { ["error"] = "unexpected" },
+                };
+                await stream.WriteAsync(Rm01.Encode(reply));
+            }
+        });
+        Func<string, IMeshClient?> connectCli = _ => new MeshClient(cliPort, cliToken, TimeSpan.FromSeconds(5));
+        foreach (var (cmd, expect) in new[] {
+            (new[] { "--mesh", "status", "--root", launcher }, "Mesh node running."),
+            (new[] { "--mesh", "peers", "--root", launcher }, "peer-box2 (connected)"),
+            (new[] { "--mesh", "pair-begin", "--root", launcher }, "tok-xyz"),
+            (new[] { "--mesh", "pair-accept", "tok-xyz", "--address", "10.0.0.2:7777", "--root", launcher }, "Pairing accepted"),
+            (new[] { "--mesh", "revoke", "peer-box2", "--root", launcher }, "Revoked peer peer-box2"),
+            (new[] { "--mesh", "estop", "--reason", "drill", "--root", launcher }, "emergency stop activated"),
+            (new[] { "--mesh", "tunnels", "--sync", "--root", launcher }, "Synced 3 tunnel(s)."),
+        }) {
+            using var output = new StringWriter();
+            var rc = await MeshCommand.Run(cmd, output, CancellationToken.None, connectCli);
+            Require(rc == 0 && output.ToString().Contains(expect), $"mesh {cmd[1]} output: {output}");
+        }
+        await cliTask;
+        cliListener.Stop();
+        Require(cliOps.SequenceEqual(["bsm.hello", "bsm.peers", "bsm.pair.begin", "bsm.pair.accept", "bsm.revoke", "bsm.estop", "bsm.tunnels"]),
+            "mesh CLI sent all ops over loopback: " + string.Join(",", cliOps));
+
+        Console.WriteLine($"PASS local mesh: {assertions} assertions; host.json mesh, PHP choice, serve argv, loopback status/doctor/shutdown, --mesh-serve, portable PHP fallback, --mesh CLI.");
         return assertions;
     }
 

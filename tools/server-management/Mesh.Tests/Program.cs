@@ -508,6 +508,130 @@ Console.WriteLine($"Mesh client tests passed ({assertions} assertions).");
     Console.WriteLine($"Mesh PHP installer tests passed ({pinAssertions} assertions).");
 }
 
+// ---- MeshConfig & MeshControlClient ----
+{
+    var cfgAssertions = 0;
+    void CCheck(bool cond, string name) { cfgAssertions++; if (!cond) throw new Exception("Config/control failed: " + name); }
+    void CThrows<T>(Action action, string name) where T : Exception {
+        try { action(); } catch (T) { cfgAssertions++; return; }
+        throw new Exception("Config/control did not reject: " + name);
+    }
+    async Task CThrowsAsync<T>(Func<Task> action, string name) where T : Exception {
+        try { await action(); } catch (T) { cfgAssertions++; return; }
+        throw new Exception("Config/control did not reject async: " + name);
+    }
+
+    var single = MeshConfig.ParseGroupJson("""{"group":"g","regions":[{"id":"mainland","port":1714,"transfer_port":1814},{"id":"ocean","port":1715}]}""");
+    CCheck(!single.IsMultiHost && !single.HasRemoteRegions && single.LocalRegionIds().SetEquals(["mainland", "ocean"])
+        && single.RequiredTunnels(out var singleProblems).Count == 0 && singleProblems.Count == 0, "single-host topology stays plain");
+
+    var multiJson = """
+        {
+          "group": "earth",
+          "host_id": "box1",
+          "hosts": {
+            "box1": { "primary": true, "doorman_port": 1700, "roles": ["coordinator", "relay"] },
+            "box2": { "peer_id": "peer-box2", "public_host": "box2.example", "doorman_port": 1701 },
+            "box3": { "doorman_port": 1702 }
+          },
+          "regions": [
+            { "id": "mainland", "port": 1714, "transfer_port": 1814 },
+            { "id": "ocean", "host": "box2", "port": 1720, "transfer_port": 1820 },
+            { "id": "desert", "host": "box3", "port": 1730 }
+          ]
+        }
+        """;
+    var box1 = MeshConfig.ParseGroupJson(multiJson);
+    CCheck(box1.IsMultiHost && box1.HasRemoteRegions && box1.LocalRegionIds().SetEquals(["mainland"]), "box1 owns only hostless primary region");
+    var box2 = MeshConfig.ParseGroupJson(multiJson, envHostId: "box2");
+    CCheck(box2.LocalHostId == "box2" && box2.LocalRegionIds().SetEquals(["ocean"]), "CIV13_HOST_ID overrides host_id");
+    var map = box1.ToRegionMap(new Dictionary<string, string> { ["ocean"] = "/data/ocean/transfers.sqlite" });
+    CCheck(map.ResolveRegion("mainland").IsRemote == false && map.ResolveRegion("ocean") == (true, "box2", "peer-box2")
+        && map.ResolveRegion("desert") == (true, "box3", null), "ToRegionMap omits unpaired host peer_id so it fails closed");
+    CCheck(map.RegionForStore("/data/ocean/transfers.sqlite") == "ocean", "ToRegionMap inverts transferStores");
+    var tunnels = box1.RequiredTunnels(out var tProblems);
+    CCheck(tunnels.Select(t => $"{t.Purpose}:{t.RegionId}:{t.LocalPort}").SequenceEqual(["doorman:box2:1701", "game:ocean:1720", "transfer:ocean:1820"]),
+        "RequiredTunnels emits sorted game/transfer/doorman tunnels");
+    CCheck(tProblems.Count == 2 && tProblems.Any(p => p.Contains("desert")) && tProblems.Any(p => p.Contains("box3")),
+        "unpaired remote region and doorman reported as problems");
+
+    var dupJson = """
+        {
+          "host_id": "box1",
+          "hosts": { "box1": { "primary": true }, "box2": { "peer_id": "peer-box2" } },
+          "regions": [
+            { "id": "mainland", "port": 1714 },
+            { "id": "ocean", "host": "box2", "port": 1714, "transfer_port": 1820 }
+          ]
+        }
+        """;
+    var dupTunnels = MeshConfig.ParseGroupJson(dupJson).RequiredTunnels(out var dupProblems);
+    CCheck(dupProblems.Any(p => p.Contains("duplicate port 1714")) && dupTunnels.Select(t => t.LocalPort).SequenceEqual([1820]),
+        "duplicate port reported and excluded from tunnels");
+
+    CThrows<InvalidDataException>(() => MeshConfig.ParseGroupJson("""{"hosts":{"a":{"primary":true},"b":{"primary":true}},"regions":[]}"""), "multiple primaries rejected");
+    CThrows<InvalidDataException>(() => MeshConfig.ParseGroupJson("""{"hosts":{"a":{"primary":true}},"regions":[{"id":"x","host":"missing"}]}"""), "unknown region host rejected");
+    CThrows<InvalidDataException>(() => MeshConfig.ParseGroupJson("""{"hosts":{"a":{"doorman_port":80}},"regions":[]}"""), "privileged doorman port rejected");
+
+    // MeshControlClient
+    var lastOp = "";
+    JsonObject? lastFields = null;
+    var controlFake = new FakeMeshClient((op, fields) => {
+        lastOp = op;
+        lastFields = fields;
+        return op switch {
+            "bsm.hello" => new MeshReply(true, null, new JsonObject { ["ok"] = true, ["version"] = "0.1.0" }, []),
+            "doctor" => new MeshReply(true, null, new JsonObject { ["ok"] = true }, []),
+            "bsm.peers" => new MeshReply(true, null, new JsonObject {
+                ["ok"] = true,
+                ["peers"] = new JsonArray(new JsonObject {
+                    ["peer_id"] = "peer-box2", ["label"] = "Box 2", ["connected"] = true,
+                    ["scopes"] = new JsonArray("observe", "control"), ["last_seen_unix"] = 1798000000L,
+                }),
+            }, []),
+            "bsm.pair.begin" => new MeshReply(true, null, new JsonObject {
+                ["ok"] = true, ["token"] = "tok-abc123", ["expires_unix"] = 1798000300L, ["scopes"] = new JsonArray("observe"),
+            }, []),
+            "bsm.pair.accept" => new MeshReply(true, null, new JsonObject { ["ok"] = true }, []),
+            "bsm.revoke" => new MeshReply(true, null, new JsonObject { ["ok"] = true }, []),
+            "bsm.estop" => new MeshReply(true, null, new JsonObject { ["ok"] = true }, []),
+            "bsm.tunnels" => new MeshReply(true, null, new JsonObject {
+                ["ok"] = true,
+                ["tunnels"] = new JsonArray(new JsonObject {
+                    ["purpose"] = "game", ["region"] = "ocean", ["peer_id"] = "peer-box2",
+                    ["local_port"] = 1720, ["remote_port"] = 1720, ["active"] = true,
+                }),
+            }, []),
+            _ => new MeshReply(false, "nope", new JsonObject(), []),
+        };
+    });
+    var ctrl = new MeshControlClient(controlFake);
+    CCheck((await ctrl.Hello()).Ok && (await ctrl.Doctor()).Ok, "hello and doctor");
+    var peers = await ctrl.Peers();
+    CCheck(peers.Ok && peers.Value!.Count == 1 && peers.Value[0] is { PeerId: "peer-box2", Connected: true }, "peers parsed");
+    var offer = await ctrl.PairBegin([MeshScopes.Observe], 300);
+    CCheck(offer.Ok && offer.Value!.Token == "tok-abc123" && lastOp == "bsm.pair.begin", "pair-begin parsed");
+    CCheck((await ctrl.PairAccept("tok-abc123", "10.0.0.2:7777", [MeshScopes.Observe])).Ok && lastOp == "bsm.pair.accept", "pair-accept ok");
+    CCheck((await ctrl.Revoke("peer-box2")).Ok && lastOp == "bsm.revoke", "revoke ok");
+    CCheck((await ctrl.EmergencyStop("maintenance")).Ok && lastFields?["reason"]?.GetValue<string>() == "maintenance", "estop ok");
+    var synced = await ctrl.SyncTunnels([new MeshTunnelSpec("game", "ocean", "box2", "peer-box2", 1720, 1720)]);
+    CCheck(synced.Ok && synced.Value!.Count == 1 && synced.Value[0].Active && lastFields?["action"]?.GetValue<string>() == "sync", "tunnels sync ok");
+    CCheck((await ctrl.Tunnels()).Ok, "tunnels list ok");
+    await CThrowsAsync<ArgumentException>(() => ctrl.PairBegin(["admin"]), "bad scope rejected in PairBegin");
+    await CThrowsAsync<ArgumentOutOfRangeException>(() => ctrl.PairBegin([MeshScopes.Observe], 5), "short TTL rejected");
+    await CThrowsAsync<ArgumentException>(() => ctrl.PairAccept("bad token", null, [MeshScopes.Observe]), "whitespace token rejected");
+    await CThrowsAsync<ArgumentException>(() => ctrl.Revoke("../bad"), "invalid peer id rejected");
+    await CThrowsAsync<ArgumentException>(() => ctrl.SyncTunnels([
+        new MeshTunnelSpec("game", "a", "b", "peer-1", 1720, 1720),
+        new MeshTunnelSpec("transfer", "a", "b", "peer-1", 1720, 1820),
+    ]), "duplicate local tunnel port rejected");
+    await CThrowsAsync<ArgumentException>(() => ctrl.SyncTunnels([new MeshTunnelSpec("ssh", "a", "b", "peer-1", 2222, 22)]), "bad tunnel purpose rejected");
+    await CThrowsAsync<ArgumentException>(() => ctrl.SyncTunnels([new MeshTunnelSpec("game", "a", "b", "peer-1", 80, 80)]), "privileged tunnel port rejected");
+    var errorClient = new MeshControlClient(new FakeMeshClient((_, _) => new MeshReply(false, "boom", new JsonObject(), [])));
+    CCheck((await errorClient.Peers()) is { Ok: false, Error: "boom" }, "error reply propagated");
+    Console.WriteLine($"Mesh config and control client tests passed ({cfgAssertions} assertions).");
+}
+
 // ---- Optional live E2E against a running bsm-mesh node ----
 var e2eState = Environment.GetEnvironmentVariable("MESH_E2E_STATE");
 if (!string.IsNullOrWhiteSpace(e2eState)) {
