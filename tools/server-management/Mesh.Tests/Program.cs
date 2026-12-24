@@ -601,6 +601,15 @@ Console.WriteLine($"Mesh client tests passed ({assertions} assertions).");
     var pairA = empty with { SharedFileGroup = "shared-prefs" };
     var pairB = empty with { RegionId = "desert", SharedFileGroup = "shared-prefs", RequiredPorts = [1740] };
     LCheck(RegionPlacement.Evaluate(pairA, hosts, [pairA, pairB], now).Verdict == PlacementVerdict.DoesNotBenefit, "shared-file group => stay");
+    var pairAStorageOnly = pairA with { StorageBackedSharedGroup = true };
+    LCheck(RegionPlacement.Evaluate(pairAStorageOnly, hosts, [pairAStorageOnly, pairB], now) is { Verdict: PlacementVerdict.DoesNotBenefit, OperatorApprovalRequired: true },
+        "shared-file group with only one storage-backed peer => stay");
+    var pairBStorage = pairB with { StorageBackedSharedGroup = true };
+    LCheck(RegionPlacement.Evaluate(pairAStorageOnly, hosts, [pairAStorageOnly, pairBStorage], now) is { Verdict: PlacementVerdict.Benefits, ToHostId: "box2", OperatorApprovalRequired: true },
+        "shared-file group with both storage-backed peers => eligible with operator approval");
+    var pairCUnbacked = empty with { RegionId = "tundra", SharedFileGroup = "shared-prefs", RequiredPorts = [1741], StorageBackedSharedGroup = false };
+    LCheck(RegionPlacement.Evaluate(pairAStorageOnly, hosts, [pairAStorageOnly, pairBStorage, pairCUnbacked], now) is { Verdict: PlacementVerdict.DoesNotBenefit, OperatorApprovalRequired: true },
+        "shared-file group with third non-storage-backed peer on same host => stay");
     var strict = new PlacementPolicy(MinScoreImprovement: 0.99);
     LCheck(RegionPlacement.Evaluate(empty, hosts, [empty], now, strict).Verdict == PlacementVerdict.DoesNotBenefit, "hysteresis blocks small delta");
     var tied = empty with { RequiredPorts = [1799] };
@@ -953,6 +962,38 @@ Console.WriteLine($"Mesh client tests passed ({assertions} assertions).");
                     ["free_memory_mb"] = 1024, ["total_memory_mb"] = 8192, ["free_disk_mb"] = 8192,
                     ["used_ports"] = new JsonArray(1714),
                 }, []),
+            "bsm.panel.snapshot" => new MeshReply(true, null, new JsonObject {
+                ["ok"] = true, ["schema"] = "bsm.panel.v1", ["host_id"] = fields?["peer"]?.GetValue<string>() == "peer-box2" ? "box2" : "box1",
+                ["peer_id"] = fields?["peer"]?.GetValue<string>() == "peer-box2" ? "peer-box2" : "peer-box1",
+                ["wan_ready"] = true, ["tunnels_active"] = 2, ["provenance"] = "measured",
+                ["regions"] = new JsonArray(new JsonObject {
+                    ["id"] = "ocean", ["name"] = "Ocean", ["run"] = "awake", ["players"] = 3,
+                    ["mainland"] = false, ["build"] = "current", ["problems_count"] = 1,
+                }),
+                ["host_metrics"] = new JsonObject {
+                    ["host_id"] = "box1", ["peer_id"] = "peer-box1", ["online"] = true,
+                    ["free_cores"] = 1.5, ["free_memory_mb"] = 1024, ["free_disk_mb"] = 8192,
+                    ["used_ports"] = new JsonArray(1714),
+                },
+            }, []),
+            "bsm.panel.action" => new MeshReply(true, null, new JsonObject {
+                ["ok"] = true, ["action"] = fields?["action"]?.GetValue<string>(),
+                ["region_id"] = fields?["region_id"]?.GetValue<string>(),
+                ["queued"] = true, ["request_id"] = "pnl-abc123",
+            }, []),
+            "bsm.storage.sync" => fields?["scope"]?.GetValue<string>() == "savestream" && fields?["direction"]?.GetValue<string>() == "push" && fields?["required_marker"] == null
+                ? new MeshReply(false, null, new JsonObject {
+                    ["ok"] = false, ["scope"] = "savestream", ["direction"] = "push", ["ready"] = false,
+                    ["files_count"] = 0, ["total_bytes"] = 0, ["bytes_transferred"] = 0, ["deduped_bytes"] = 0,
+                    ["missing_marker"] = "save_complete.txt", ["provenance"] = "measured",
+                }, [])
+                : new MeshReply(true, null, new JsonObject {
+                    ["ok"] = true, ["scope"] = fields?["scope"]?.GetValue<string>(),
+                    ["direction"] = fields?["direction"]?.GetValue<string>(),
+                    ["ready"] = true, ["checkpoint_id"] = "chk-0123456789abcdef",
+                    ["files_count"] = 3, ["total_bytes"] = 4096L, ["bytes_transferred"] = 2048L,
+                    ["deduped_bytes"] = 2048L, ["provenance"] = "measured",
+                }, []),
             _ => new MeshReply(false, "nope", new JsonObject(), []),
         };
     });
@@ -1039,6 +1080,45 @@ Console.WriteLine($"Mesh client tests passed ({assertions} assertions).");
     var errorClient = new MeshControlClient(new FakeMeshClient((_, _) => new MeshReply(false, "boom", new JsonObject(), [])));
     CCheck((await errorClient.Peers()) is { Ok: false, Error: "boom" }, "error reply propagated");
     CCheck((await errorClient.Metrics()) is { Ok: false, Error: "boom" }, "metrics error reply propagated");
+
+    // PanelSnapshot, PanelAction, and StorageSync
+    var localSnap = await ctrl.PanelSnapshot();
+    CCheck(localSnap.Ok && lastOp == "bsm.panel.snapshot"
+        && localSnap.Value is { Schema: "bsm.panel.v1", HostId: "box1", WanReady: true, TunnelsActive: 2, Provenance: "measured" }
+        && localSnap.Value.Regions.Count == 1 && localSnap.Value.Regions[0] is { Id: "ocean", Run: "awake", Players: 3, ProblemsCount: 1 }
+        && localSnap.Value.HostMetrics is { FreeCores: 1.5 }, "local bsm.panel.snapshot parsed");
+    var peerSnap = await ctrl.PanelSnapshot("peer-box2");
+    CCheck(peerSnap.Ok && lastFields?["peer"]?.GetValue<string>() == "peer-box2" && peerSnap.Value?.HostId == "box2", "peer bsm.panel.snapshot parsed");
+    await CThrowsAsync<ArgumentException>(() => ctrl.PanelSnapshot("../bad"), "invalid peer id rejected in PanelSnapshot");
+
+    foreach (var allowedAction in new[] { "start", "stop", "restart", "wake" }) {
+        var actRes = await ctrl.PanelAction("ocean", allowedAction, "peer-box2");
+        CCheck(actRes.Ok && lastOp == "bsm.panel.action"
+            && actRes.Value is { RegionId: "ocean", Queued: true, RequestId: "pnl-abc123" }
+            && actRes.Value.Action == allowedAction, "panel action allowed: " + allowedAction);
+    }
+    await CThrowsAsync<ArgumentException>(() => ctrl.PanelAction("ocean", "kill"), "panel action rejects kill");
+    await CThrowsAsync<ArgumentException>(() => ctrl.PanelAction("ocean", "update"), "panel action rejects update");
+    await CThrowsAsync<ArgumentException>(() => ctrl.PanelAction("../ocean", "start"), "panel action rejects traversal region id");
+    await CThrowsAsync<ArgumentException>(() => ctrl.PanelAction("bad..id", "start"), "panel action rejects .. region id");
+    await CThrowsAsync<ArgumentException>(() => ctrl.PanelAction("ocean", "start", "../bad"), "panel action rejects invalid peer id");
+
+    var syncReady = await ctrl.StorageSync("savestream", "plan", requiredMarker: "save_complete.txt", targetPeer: "peer-box2", relPath: "slot1", checkpointId: "chk-1");
+    CCheck(syncReady.Ok && lastOp == "bsm.storage.sync"
+        && syncReady.Value is { Scope: "savestream", Direction: "plan", Ready: true, CheckpointId: "chk-0123456789abcdef", FilesCount: 3, TotalBytes: 4096, BytesTransferred: 2048, DedupedBytes: 2048, Provenance: "measured" },
+        "storage sync ready reply parsed");
+    var syncGated = await ctrl.StorageSync("savestream", "push");
+    CCheck(!syncGated.Ok && syncGated.Value is { Ready: false, MissingMarker: "save_complete.txt" },
+        "storage sync missing_marker propagated with structured result");
+    await CThrowsAsync<ArgumentException>(() => ctrl.StorageSync("secrets", "plan"), "storage sync rejects unknown scope");
+    await CThrowsAsync<ArgumentException>(() => ctrl.StorageSync("records", "delete"), "storage sync rejects unknown direction");
+    await CThrowsAsync<ArgumentException>(() => ctrl.StorageSync("records", "plan", relPath: "../escape"), "storage sync rejects traversal relPath");
+    await CThrowsAsync<ArgumentException>(() => ctrl.StorageSync("records", "plan", relPath: "/etc/passwd"), "storage sync rejects absolute relPath");
+    await CThrowsAsync<ArgumentException>(() => ctrl.StorageSync("records", "plan", relPath: "C:/windows"), "storage sync rejects drive letter relPath");
+    await CThrowsAsync<ArgumentException>(() => ctrl.StorageSync("records", "plan", relPath: "a\\b"), "storage sync rejects backslash relPath");
+    await CThrowsAsync<ArgumentException>(() => ctrl.StorageSync("records", "plan", requiredMarker: "../evil"), "storage sync rejects invalid marker");
+    await CThrowsAsync<ArgumentException>(() => ctrl.StorageSync("records", "plan", targetPeer: "../bad"), "storage sync rejects invalid targetPeer");
+    await CThrowsAsync<ArgumentException>(() => ctrl.StorageSync("records", "plan", checkpointId: "../bad"), "storage sync rejects invalid checkpointId");
 
     // End-to-end RegionPlacement.Plan from parsed bsm.metrics payloads.
     var planNow = DateTimeOffset.Parse("2026-06-01T12:00:00Z");

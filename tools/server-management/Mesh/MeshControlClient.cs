@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace Civ13.ServerManagement.Mesh;
 
@@ -29,9 +30,53 @@ public sealed record MeshTunnelStatus(
     bool Active,
     string? Error);
 
+public sealed record MeshPanelRegionSummary(
+    string Id,
+    string? Name,
+    string Run,
+    int? Players,
+    bool Mainland,
+    string? Host,
+    string? LastSave,
+    string? Build,
+    int ProblemsCount);
+
+public sealed record MeshPanelSnapshot(
+    string Schema,
+    string? HostId,
+    string PeerId,
+    IReadOnlyList<MeshPanelRegionSummary> Regions,
+    MeshHostMetrics? HostMetrics,
+    bool WanReady,
+    int TunnelsActive,
+    string Provenance);
+
+public sealed record MeshPanelActionResult(
+    string Action,
+    string RegionId,
+    bool Queued,
+    string? RequestId);
+
+public sealed record MeshStorageSyncResult(
+    string Scope,
+    string Direction,
+    bool Ready,
+    string? CheckpointId,
+    int FilesCount,
+    long TotalBytes,
+    long BytesTransferred,
+    long DedupedBytes,
+    string? MissingMarker,
+    string Provenance);
+
 // Typed client over IMeshClient for B2/B4 rigmesh node control operations (design sec. 2.1).
 public sealed class MeshControlClient(IMeshClient client) {
     public static readonly HashSet<string> AllowedTunnelPurposes = new(StringComparer.Ordinal) { "game", "transfer", "doorman", "relay_control" };
+    public static readonly HashSet<string> AllowedPanelActions = new(StringComparer.Ordinal) { "start", "stop", "restart", "wake" };
+    public static readonly HashSet<string> AllowedStorageScopes = new(StringComparer.Ordinal) { "records", "front_door", "savestream", "builds" };
+    public static readonly HashSet<string> AllowedStorageDirections = new(StringComparer.Ordinal) { "plan", "push", "pull" };
+    public static readonly Regex PanelRegionId = new("^[A-Za-z0-9._-]{1,64}$", RegexOptions.CultureInvariant);
+    public static readonly Regex MarkerName = new("^[A-Za-z0-9._-]{1,128}$", RegexOptions.CultureInvariant);
 
     public async Task<MeshControlResult<JsonObject>> Hello(CancellationToken ct = default) {
         var reply = await client.Request("bsm.hello", ct: ct);
@@ -94,6 +139,185 @@ public sealed class MeshControlClient(IMeshClient client) {
         var freeDiskMb = NonNegativeDouble(obj, "free_disk_mb");
         var usedPorts = ReadPorts(obj["used_ports"]);
         return new MeshHostMetrics(hostId, online, isPrimary, hasRelay, freeCores, freeMemoryMb, freeDiskMb, usedPorts);
+    }
+
+    public async Task<MeshControlResult<MeshPanelSnapshot>> PanelSnapshot(string? peerId = null, CancellationToken ct = default) {
+        JsonObject? fields = null;
+        if (peerId != null) {
+            if (string.IsNullOrEmpty(peerId) || !MeshActionPolicy.PeerId.IsMatch(peerId))
+                throw new ArgumentException("Invalid peer id.", nameof(peerId));
+            fields = new JsonObject { ["peer"] = peerId };
+        }
+        var reply = await client.Request("bsm.panel.snapshot", fields, ct: ct);
+        if (!reply.Ok)
+            return MeshControlResult<MeshPanelSnapshot>.Fail(reply.Error ?? "bsm.panel.snapshot failed", reply.Header);
+        return MeshControlResult<MeshPanelSnapshot>.Success(ParsePanelSnapshot(reply.Header), reply.Header);
+    }
+
+    public async Task<MeshControlResult<MeshPanelSnapshot>> PushPanelSnapshot(
+        IReadOnlyList<MeshPanelRegionSummary> regions,
+        CancellationToken ct = default) {
+        var arr = new JsonArray();
+        foreach (var region in regions) {
+            if (string.IsNullOrEmpty(region.Id) || region.Id.Contains("..", StringComparison.Ordinal) || !PanelRegionId.IsMatch(region.Id))
+                throw new ArgumentException("Invalid region id: " + region.Id, nameof(regions));
+            var obj = new JsonObject {
+                ["id"] = region.Id,
+                ["run"] = region.Run,
+                ["mainland"] = region.Mainland,
+                ["problems_count"] = Math.Max(0, region.ProblemsCount),
+            };
+            if (!string.IsNullOrWhiteSpace(region.Name)) obj["name"] = region.Name;
+            if (region.Players is { } p && p >= 0) obj["players"] = p;
+            else obj["players"] = null;
+            if (!string.IsNullOrWhiteSpace(region.Host)) obj["host"] = region.Host;
+            if (!string.IsNullOrWhiteSpace(region.LastSave)) obj["last_save"] = region.LastSave;
+            if (!string.IsNullOrWhiteSpace(region.Build)) obj["build"] = region.Build;
+            arr.Add(obj);
+        }
+        var reply = await client.Request("bsm.panel.snapshot", new JsonObject { ["regions"] = arr }, ct: ct);
+        if (!reply.Ok)
+            return MeshControlResult<MeshPanelSnapshot>.Fail(reply.Error ?? "bsm.panel.snapshot failed", reply.Header);
+        return MeshControlResult<MeshPanelSnapshot>.Success(ParsePanelSnapshot(reply.Header), reply.Header);
+    }
+
+    public static MeshPanelSnapshot ParsePanelSnapshot(JsonObject obj) {
+        var schema = Str(obj, "schema") ?? "";
+        var hostId = Str(obj, "host_id");
+        var peerId = Str(obj, "peer_id") ?? "";
+        var wanReady = Bool(obj, "wan_ready");
+        var tunnelsActive = Math.Max(0, NonNegativeInt(obj, "tunnels_active") ?? 0);
+        var provenance = Str(obj, "provenance") ?? "untested";
+        var metrics = obj["host_metrics"] is JsonObject hm ? ParseHostMetrics(hm, hostId) : null;
+        var regions = new List<MeshPanelRegionSummary>();
+        if (obj["regions"] is JsonArray arr) {
+            foreach (var item in arr.OfType<JsonObject>()) {
+                var id = Str(item, "id") ?? Str(item, "region_id");
+                if (string.IsNullOrEmpty(id)) continue;
+                regions.Add(new MeshPanelRegionSummary(
+                    Id: id,
+                    Name: Str(item, "name"),
+                    Run: Str(item, "run") ?? "unknown",
+                    Players: NonNegativeInt(item, "players"),
+                    Mainland: Bool(item, "mainland"),
+                    Host: Str(item, "host"),
+                    LastSave: Str(item, "last_save"),
+                    Build: Str(item, "build"),
+                    ProblemsCount: Math.Max(0, NonNegativeInt(item, "problems_count") ?? 0)));
+            }
+        }
+        return new MeshPanelSnapshot(schema, hostId, peerId, regions, metrics, wanReady, tunnelsActive, provenance);
+    }
+
+    public async Task<MeshControlResult<MeshPanelActionResult>> PanelAction(
+        string regionId,
+        string action,
+        string? peerId = null,
+        CancellationToken ct = default) {
+        if (string.IsNullOrEmpty(regionId) || regionId.Contains("..", StringComparison.Ordinal) || !PanelRegionId.IsMatch(regionId))
+            throw new ArgumentException("Invalid region id.", nameof(regionId));
+        if (string.IsNullOrEmpty(action) || !AllowedPanelActions.Contains(action))
+            throw new ArgumentException("Unsupported panel action: " + action, nameof(action));
+        var fields = new JsonObject {
+            ["region_id"] = regionId,
+            ["action"] = action,
+        };
+        if (peerId != null) {
+            if (string.IsNullOrEmpty(peerId) || !MeshActionPolicy.PeerId.IsMatch(peerId))
+                throw new ArgumentException("Invalid peer id.", nameof(peerId));
+            fields["peer"] = peerId;
+        }
+        var reply = await client.Request("bsm.panel.action", fields, ct: ct);
+        if (!reply.Ok)
+            return MeshControlResult<MeshPanelActionResult>.Fail(reply.Error ?? "bsm.panel.action failed", reply.Header);
+        return MeshControlResult<MeshPanelActionResult>.Success(new MeshPanelActionResult(
+            Action: Str(reply.Header, "action") ?? action,
+            RegionId: Str(reply.Header, "region_id") ?? regionId,
+            Queued: Bool(reply.Header, "queued"),
+            RequestId: Str(reply.Header, "request_id")), reply.Header);
+    }
+
+    public async Task<MeshControlResult<MeshStorageSyncResult>> StorageSync(
+        string scope,
+        string direction,
+        string? requiredMarker = null,
+        string? targetPeer = null,
+        string? relPath = null,
+        string? checkpointId = null,
+        CancellationToken ct = default) {
+        if (string.IsNullOrEmpty(scope) || !AllowedStorageScopes.Contains(scope))
+            throw new ArgumentException("Unsupported storage scope: " + scope, nameof(scope));
+        if (string.IsNullOrEmpty(direction) || !AllowedStorageDirections.Contains(direction))
+            throw new ArgumentException("Unsupported storage direction: " + direction, nameof(direction));
+        var fields = new JsonObject {
+            ["scope"] = scope,
+            ["direction"] = direction,
+        };
+        if (requiredMarker != null) {
+            if (requiredMarker.Length == 0 || requiredMarker.Contains("..", StringComparison.Ordinal) || !MarkerName.IsMatch(requiredMarker))
+                throw new ArgumentException("Invalid required marker name.", nameof(requiredMarker));
+            fields["required_marker"] = requiredMarker;
+        }
+        if (targetPeer != null) {
+            if (string.IsNullOrEmpty(targetPeer) || !MeshActionPolicy.PeerId.IsMatch(targetPeer))
+                throw new ArgumentException("Invalid target peer id.", nameof(targetPeer));
+            fields["target_peer"] = targetPeer;
+        }
+        if (relPath != null) {
+            ValidateRelativePath(relPath, nameof(relPath));
+            if (relPath.Length > 0) fields["rel_path"] = relPath;
+        }
+        if (checkpointId != null) {
+            if (checkpointId.Length == 0 || checkpointId.Contains("..", StringComparison.Ordinal) || !MeshActionPolicy.RequestId.IsMatch(checkpointId))
+                throw new ArgumentException("Invalid checkpoint id.", nameof(checkpointId));
+            fields["checkpoint_id"] = checkpointId;
+        }
+        var reply = await client.Request("bsm.storage.sync", fields, ct: ct);
+        if (!reply.Ok) {
+            if (reply.Header.ContainsKey("ready") && Str(reply.Header, "missing_marker") is { Length: > 0 } marker) {
+                var gated = ParseStorageSync(reply.Header, scope, direction);
+                return new MeshControlResult<MeshStorageSyncResult>(false, gated, reply.Error ?? "missing required marker: " + marker, reply.Header);
+            }
+            return MeshControlResult<MeshStorageSyncResult>.Fail(reply.Error ?? "bsm.storage.sync failed", reply.Header);
+        }
+        return MeshControlResult<MeshStorageSyncResult>.Success(ParseStorageSync(reply.Header, scope, direction), reply.Header);
+    }
+
+    public static MeshStorageSyncResult ParseStorageSync(JsonObject obj, string fallbackScope = "", string fallbackDirection = "") =>
+        new(
+            Scope: Str(obj, "scope") ?? fallbackScope,
+            Direction: Str(obj, "direction") ?? fallbackDirection,
+            Ready: Bool(obj, "ready"),
+            CheckpointId: Str(obj, "checkpoint_id"),
+            FilesCount: NonNegativeInt(obj, "files_count") ?? 0,
+            TotalBytes: NonNegativeLong(obj, "total_bytes") ?? 0,
+            BytesTransferred: NonNegativeLong(obj, "bytes_transferred") ?? 0,
+            DedupedBytes: NonNegativeLong(obj, "deduped_bytes") ?? 0,
+            MissingMarker: Str(obj, "missing_marker"),
+            Provenance: Str(obj, "provenance") ?? "untested");
+
+    private static void ValidateRelativePath(string relPath, string paramName) {
+        if (relPath.Length == 0) return;
+        if (relPath.IndexOfAny(['\0', '\r', '\n', '\\']) >= 0)
+            throw new ArgumentException("Relative storage path must be a POSIX path without control chars or backslashes.", paramName);
+        if (relPath.StartsWith('/') || (relPath.Length >= 2 && char.IsAsciiLetter(relPath[0]) && relPath[1] == ':'))
+            throw new ArgumentException("Relative storage path must not be absolute.", paramName);
+        foreach (var segment in relPath.Split('/')) {
+            if (segment == "..")
+                throw new ArgumentException("Relative storage path must not contain parent traversal.", paramName);
+        }
+    }
+
+    private static int? NonNegativeInt(JsonObject obj, string name) {
+        var val = NonNegativeLong(obj, name);
+        return val is >= 0 and <= int.MaxValue ? (int)val.Value : null;
+    }
+
+    private static long? NonNegativeLong(JsonObject obj, string name) {
+        if (obj[name] is not JsonValue v) return null;
+        if (v.TryGetValue<long>(out var l)) return l >= 0 ? l : null;
+        if (v.TryGetValue<int>(out var i)) return i >= 0 ? i : null;
+        return null;
     }
 
     public async Task<MeshControlResult<MeshPairOffer>> PairBegin(

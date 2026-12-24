@@ -623,7 +623,71 @@ static class LocalMeshTests {
         var missingClient = LocalMesh.ControlClient(Path.Combine(dir, "missing-ipc"));
         Require(missingClient.Client == null && missingClient.Problem != null, "ControlClient missing ipc.json");
 
-        Console.WriteLine($"PASS local mesh: {assertions} assertions; host.json mesh, PHP choice, serve argv, loopback status/doctor/shutdown, --mesh-serve, portable PHP fallback, --mesh CLI, tab helpers.");
+        // ---- MeshWanPanelBridge ----
+        var bridgeOps = new List<(string Op, JsonObject? Fields)>();
+        var bridgeClient = new MeshControlClient(new InlineMeshClient((op, fields) => {
+            bridgeOps.Add((op, fields));
+            return op switch {
+                "bsm.panel.snapshot" => new MeshReply(true, null, new JsonObject {
+                    ["ok"] = true,
+                    ["schema"] = "bsm.panel.v1",
+                    ["host_id"] = "box1",
+                    ["peer_id"] = "peer-box1",
+                    ["wan_ready"] = true,
+                    ["tunnels_active"] = 2,
+                    ["provenance"] = "measured",
+                    ["regions"] = new JsonArray(new JsonObject {
+                        ["id"] = "ocean", ["name"] = "Ocean", ["run"] = "running",
+                        ["players"] = 3, ["mainland"] = false, ["problems_count"] = 0,
+                    }),
+                    ["host_metrics"] = new JsonObject {
+                        ["host_id"] = "box1", ["peer_id"] = "peer-box1", ["online"] = true,
+                        ["free_cores"] = 4, ["free_memory_mb"] = 4096, ["free_disk_mb"] = 20000,
+                        ["used_ports"] = new JsonArray(1720),
+                    },
+                }, []),
+                "bsm.panel.action" => new MeshReply(true, null, new JsonObject {
+                    ["ok"] = true, ["action"] = fields?["action"]?.GetValue<string>(),
+                    ["region_id"] = fields?["region_id"]?.GetValue<string>(),
+                    ["queued"] = true, ["request_id"] = "pnl-1234",
+                }, []),
+                "bsm.pair.begin" => new MeshReply(true, null, new JsonObject {
+                    ["ok"] = true, ["pairing_token"] = "wan-tok-1234",
+                    ["expires_unix"] = 1798000300L, ["scopes"] = new JsonArray("observe", "lifecycle"),
+                }, []),
+                _ => new MeshReply(false, "unexpected op", new JsonObject(), []),
+            };
+        }));
+        var bridge = new MeshWanPanelBridge(bridgeClient);
+        Require(!MeshWanPanelBridge.RequiresCustomCa, "MeshWanPanelBridge requires no custom CA cert");
+        Require(MeshWanPanelBridge.FormatSummary(true) == "WAN operator panel: ready (no custom CA required)", "WAN panel ready summary");
+        Require(MeshWanPanelBridge.FormatSummary(false) == "WAN operator panel: offline (no custom CA required)", "WAN panel offline summary");
+
+        var cards = new[] {
+            new RegionCard("ocean", "Ocean", false, RegionRun.Running, "Running", 3, RegionBuild.Current, "Current", null, "", null),
+            new RegionCard("../bad", "Bad", false, RegionRun.Stopped, "Stopped", 0, RegionBuild.Current, "Current", null, "", null),
+        };
+        var projected = MeshWanPanelBridge.ProjectRegions(cards);
+        Require(projected.Count == 1 && projected[0] is { Id: "ocean", Run: "running", Players: 3 }, "ProjectRegions filters invalid ids");
+        var published = await bridge.PublishSnapshotAsync(cards);
+        Require(published.Ok && published.Value is { WanReady: true, TunnelsActive: 2 } && bridgeOps[^1].Fields?["regions"] is JsonArray, "PublishSnapshotAsync sends regions");
+        var bridgeStatus = await bridge.ReadStatusAsync();
+        Require(bridgeStatus is { Ready: true, TunnelsActive: 2, RegionCount: 1, RequiresCustomCa: false }
+            && bridgeStatus.Summary == "WAN operator panel: ready (no custom CA required)", "ReadStatusAsync returns ready status");
+        var actionRes = await bridge.InvokeActionAsync("ocean", "restart");
+        Require(actionRes.Ok && actionRes.Value is { Action: "restart", RegionId: "ocean", Queued: true, RequestId: "pnl-1234" }, "InvokeActionAsync queues allowlisted action");
+        var badActionThrew = false;
+        try { await bridge.InvokeActionAsync("ocean", "kill"); } catch (ArgumentException) { badActionThrew = true; }
+        Require(badActionThrew, "InvokeActionAsync rejects non-allowlisted kill");
+        var invite = await bridge.CreatePairingInviteAsync();
+        Require(invite.Ok && invite.Value is { Token: "wan-tok-1234" }
+            && invite.Value.Scopes.SequenceEqual([MeshScopes.Observe, MeshScopes.Lifecycle]), "CreatePairingInviteAsync uses observe+lifecycle defaults");
+        var offlineBridge = new MeshWanPanelBridge(new MeshControlClient(new InlineMeshClient((_, _) => throw new IOException("node down"))));
+        var offlineStatus = await offlineBridge.ReadStatusAsync();
+        Require(offlineStatus is { Ready: false, TunnelsActive: 0, RequiresCustomCa: false }
+            && offlineStatus.Summary == "WAN operator panel: offline (no custom CA required)", "ReadStatusAsync falls back offline on IO error");
+
+        Console.WriteLine($"PASS local mesh: {assertions} assertions; host.json mesh, PHP choice, serve argv, loopback status/doctor/shutdown, --mesh-serve, portable PHP fallback, --mesh CLI, tab helpers, WAN panel bridge.");
         return assertions;
     }
 

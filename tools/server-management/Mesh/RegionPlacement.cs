@@ -24,7 +24,8 @@ public sealed record RegionDemand(
     bool IsGateway = false,
     bool IsSingleton = false,
     string? SharedFileGroup = null,
-    DateTimeOffset? LastMovedAt = null);
+    DateTimeOffset? LastMovedAt = null,
+    bool StorageBackedSharedGroup = false);
 
 public sealed record PlacementPolicy(
     TimeSpan? Cooldown = null,
@@ -76,7 +77,8 @@ public static class RegionPlacement {
         if (region.SharedFileGroup != null && allRegions.Any(other =>
                 other.RegionId != region.RegionId
                 && string.Equals(other.SharedFileGroup, region.SharedFileGroup, StringComparison.Ordinal)
-                && string.Equals(other.CurrentHostId, region.CurrentHostId, StringComparison.Ordinal)))
+                && string.Equals(other.CurrentHostId, region.CurrentHostId, StringComparison.Ordinal)
+                && !(region.StorageBackedSharedGroup && other.StorageBackedSharedGroup)))
             return Stay(PlacementVerdict.DoesNotBenefit, "co-located with another region sharing " + region.SharedFileGroup);
         if (region.LastMovedAt is { } moved && now - moved < rules.EffectiveCooldown)
             return Stay(PlacementVerdict.DoesNotBenefit, "move cooldown is active");

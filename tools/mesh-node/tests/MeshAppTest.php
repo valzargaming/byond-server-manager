@@ -31,15 +31,31 @@ final class MeshAppTest extends TestCase
     protected function tearDown(): void
     {
         foreach ($this->dirs as $dir) {
-            if (!is_dir($dir)) {
-                continue;
-            }
-            foreach (glob($dir . DIRECTORY_SEPARATOR . '*') ?: [] as $file) {
-                @unlink($file);
-            }
-            @rmdir($dir);
+            $this->removeTree($dir);
         }
         $this->dirs = [];
+    }
+
+    private function removeTree(string $path): void
+    {
+        if (is_link($path) || is_file($path)) {
+            @unlink($path);
+
+            return;
+        }
+        if (!is_dir($path)) {
+            return;
+        }
+        $entries = @scandir($path);
+        if (is_array($entries)) {
+            foreach ($entries as $entry) {
+                if ($entry === '.' || $entry === '..') {
+                    continue;
+                }
+                $this->removeTree($path . DIRECTORY_SEPARATOR . $entry);
+            }
+        }
+        @rmdir($path);
     }
 
     public function testHelloOverLoopbackIpc(): void
@@ -480,6 +496,439 @@ final class MeshAppTest extends TestCase
         $nodeA->stop();
         $nodeB->stop();
         $echo->close();
+    }
+
+    public function testPanelSnapshotOverIpcProviderAndNetwork(): void
+    {
+        $loop = Loop::get();
+        $stateA = $this->tempDir();
+        $stateB = $this->tempDir();
+        $pStateA = new PersistentNodeState($stateA);
+        $pStateB = new PersistentNodeState($stateB);
+        $idA = $pStateA->loadOrCreateIdentity();
+        $idB = $pStateB->loadOrCreateIdentity();
+
+        $trustA = new TrustStore();
+        $trustA->trust($idB->publicKey, 'node-b', [CapabilityScope::Observe]);
+        $trustB = new TrustStore();
+        $trustB->trust($idA->publicKey, 'node-a', [CapabilityScope::Observe]);
+
+        $localNode = Node::localOnly(new EnvDoctor([]), $loop);
+        $localState = $this->tempDir();
+        MeshApp::register($localNode, new PersistentNodeState($localState), hostId: 'box1');
+        $localInfo = (new IpcService($localNode, $localState))->start();
+        $localTok = trim((string) file_get_contents($localState . DIRECTORY_SEPARATOR . 'ipc-token'));
+        $localPort = (int) $localInfo['port'];
+
+        // Push cached regions over IPC and verify non-allowlisted secret/path fields are stripped.
+        $snap = $this->request($localPort, [
+            'op' => 'bsm.panel.snapshot',
+            'token' => $localTok,
+            'regions' => [[
+                'id' => 'ocean',
+                'name' => 'Ocean Shard',
+                'run' => 'AWAKE',
+                'players' => 3,
+                'mainland' => false,
+                'host' => 'box1',
+                'build' => 'up_to_date',
+                'problems' => [['text' => 'lag']],
+                'path' => '/secret/path',
+                'token' => 'secret-token-value',
+                'config' => ['db' => 'pw'],
+            ]],
+        ]);
+        self::assertTrue($snap->header['ok'] ?? false);
+        self::assertSame(MeshApp::PANEL_SCHEMA, $snap->header['schema']);
+        self::assertSame('box1', $snap->header['host_id']);
+        self::assertSame($localNode->identity->peerId, $snap->header['peer_id']);
+        self::assertFalse($snap->header['wan_ready']);
+        self::assertSame(0, $snap->header['tunnels_active']);
+        self::assertIsArray($snap->header['host_metrics']);
+        self::assertCount(1, $snap->header['regions']);
+        $region = $snap->header['regions'][0];
+        self::assertSame('ocean', $region['id']);
+        self::assertSame('awake', $region['run']);
+        self::assertSame(3, $region['players']);
+        self::assertSame(1, $region['problems_count']);
+        self::assertArrayNotHasKey('path', $region);
+        self::assertArrayNotHasKey('token', $region);
+        self::assertArrayNotHasKey('config', $region);
+        $localNode->stop();
+
+        // Provider + two-node R3 observe scope enforcement + invoke status cache refresh.
+        $policy = new SharePolicy(
+            networkEnabled: true,
+            enabledScopes: [CapabilityScope::Observe, CapabilityScope::Lifecycle, CapabilityScope::Control],
+        );
+        $nodeA = new Node(new EnvDoctor([]), new HardwareRegistry([new PhpCpuBackend()]), loop: $loop, identity: $idA, trustStore: $trustA, policy: $policy);
+        $nodeB = new Node(new EnvDoctor([]), new HardwareRegistry([new PhpCpuBackend()]), loop: $loop, identity: $idB, trustStore: $trustB, policy: $policy);
+        MeshApp::register($nodeA, $pStateA, hostId: 'box1');
+        $appB = MeshApp::register(
+            $nodeB,
+            $pStateB,
+            hostId: 'box2',
+            panelSnapshotProvider: static fn (): array => [
+                'regions' => [[
+                    'id' => 'mainland',
+                    'name' => 'Mainland',
+                    'run' => 'awake',
+                    'players' => 5,
+                    'mainland' => true,
+                    'token' => 'must-not-leak',
+                ]],
+                'provenance' => 'simulated',
+            ],
+        );
+
+        $netB = $nodeB->startNetworkListener(static fn (Frame $f): Frame => new Frame(['error' => 'unsupported']), '127.0.0.1:0');
+        $pStateA->savePeerEndpoint($idB->peerId, substr($netB, 6));
+        $infoA = (new IpcService($nodeA, $stateA))->start();
+        $tokA = trim((string) file_get_contents($stateA . DIRECTORY_SEPARATOR . 'ipc-token'));
+
+        $remoteSnap = $this->request((int) $infoA['port'], [
+            'op' => 'bsm.panel.snapshot',
+            'token' => $tokA,
+            'peer' => $idB->peerId,
+        ]);
+        self::assertTrue($remoteSnap->header['ok'] ?? false);
+        self::assertSame(MeshApp::PANEL_SCHEMA, $remoteSnap->header['schema']);
+        self::assertTrue($remoteSnap->header['wan_ready']);
+        self::assertSame('simulated', $remoteSnap->header['provenance']);
+        self::assertSame('mainland', $remoteSnap->header['regions'][0]['id']);
+        self::assertArrayNotHasKey('token', $remoteSnap->header['regions'][0]);
+
+        // Network caller attempting to inject regions must not overwrite nodeB state.
+        $networkRead = $appB->panelSnapshotNetwork(new Frame([
+            'op' => 'bsm.panel.snapshot',
+            'regions' => [['id' => 'spoofed', 'run' => 'stopped']],
+        ]), $idA->peerId);
+        self::assertSame('mainland', $networkRead->header['regions'][0]['id']);
+
+        // Without observe scope, R3 bsm.panel.snapshot is refused.
+        $trustB->trust($idA->publicKey, 'node-a', [CapabilityScope::Lifecycle]);
+        $denied = $this->request((int) $infoA['port'], [
+            'op' => 'bsm.panel.snapshot',
+            'token' => $tokA,
+            'peer' => $idB->peerId,
+        ]);
+        self::assertArrayHasKey('error', $denied->header);
+
+        // bsm.invoke status reply refreshes cached regions on a node without provider.
+        $nodeC = Node::localOnly(new EnvDoctor([]), $loop);
+        $appC = MeshApp::register($nodeC, new PersistentNodeState($this->tempDir()), hostId: 'box3');
+        $trustC = $nodeC->trustStore;
+        $trustC->trust($idA->publicKey, 'node-a', [CapabilityScope::Observe]);
+        $timer = $loop->addTimer(3.0, static fn () => $loop->stop());
+        $appC->invokeNetwork(new Frame([
+            'op' => 'bsm.invoke',
+            'script' => 'shard_group',
+            'region' => 'desert',
+            'args' => ['status', '--region', 'desert'],
+            'timeout_ms' => 2000,
+        ]), $idA->peerId)->then(static fn () => $loop->stop());
+        $appC->next(new Frame(['op' => 'bsm.next', 'timeout_ms' => 1000]))->then(static function (Frame $r) use ($appC): void {
+            $req = $r->header['request'] ?? null;
+            if (is_array($req)) {
+                $appC->reply(new Frame([
+                    'op' => 'bsm.reply',
+                    'request_id' => $req['request_id'],
+                    'ok' => true,
+                    'exit' => 0,
+                    'control_line' => '{"id":"desert","state":"asleep","players":0,"secret":"drop-me"}',
+                ]));
+            }
+        });
+        $loop->run();
+        $loop->cancelTimer($timer);
+        $afterInvoke = $appC->panelSnapshotNetwork(new Frame(['op' => 'bsm.panel.snapshot']), $idA->peerId);
+        self::assertSame('desert', $afterInvoke->header['regions'][0]['id']);
+        self::assertSame('asleep', $afterInvoke->header['regions'][0]['run']);
+        self::assertArrayNotHasKey('secret', $afterInvoke->header['regions'][0]);
+
+        $nodeA->stop();
+        $nodeB->stop();
+        $nodeC->stop();
+    }
+
+    public function testPanelActionAllowlistScopeRefusalAndQueueFlow(): void
+    {
+        $loop = Loop::get();
+        $stateA = $this->tempDir();
+        $stateB = $this->tempDir();
+        $pStateA = new PersistentNodeState($stateA);
+        $pStateB = new PersistentNodeState($stateB);
+        $idA = $pStateA->loadOrCreateIdentity();
+        $idB = $pStateB->loadOrCreateIdentity();
+
+        $trustA = new TrustStore();
+        $trustA->trust($idB->publicKey, 'node-b', [CapabilityScope::Observe, CapabilityScope::Lifecycle]);
+        $trustB = new TrustStore();
+        $trustB->trust($idA->publicKey, 'node-a', [CapabilityScope::Observe]);
+
+        $policy = new SharePolicy(
+            networkEnabled: true,
+            enabledScopes: [CapabilityScope::Observe, CapabilityScope::Lifecycle, CapabilityScope::Control],
+        );
+        $nodeA = new Node(new EnvDoctor([]), new HardwareRegistry([new PhpCpuBackend()]), loop: $loop, identity: $idA, trustStore: $trustA, policy: $policy);
+        $nodeB = new Node(new EnvDoctor([]), new HardwareRegistry([new PhpCpuBackend()]), loop: $loop, identity: $idB, trustStore: $trustB, policy: $policy);
+
+        MeshApp::register($nodeA, $pStateA, hostId: 'box1');
+        $appB = MeshApp::register($nodeB, $pStateB, hostId: 'box2');
+
+        $netB = $nodeB->startNetworkListener(static fn (Frame $f): Frame => new Frame(['error' => 'unsupported']), '127.0.0.1:0');
+        $pStateA->savePeerEndpoint($idB->peerId, substr($netB, 6));
+
+        $infoA = (new IpcService($nodeA, $stateA))->start();
+        $infoB = (new IpcService($nodeB, $stateB))->start();
+        $tokA = trim((string) file_get_contents($stateA . DIRECTORY_SEPARATOR . 'ipc-token'));
+        $tokB = trim((string) file_get_contents($stateB . DIRECTORY_SEPARATOR . 'ipc-token'));
+
+        // Reject invalid region_id, invalid action, and arbitrary args/commands.
+        foreach ([
+            ['region_id' => '../ocean', 'action' => 'start'],
+            ['region_id' => 'ocean;rm', 'action' => 'start'],
+            ['region_id' => str_repeat('a', 65), 'action' => 'start'],
+            ['region_id' => 'ocean', 'action' => 'kill'],
+            ['region_id' => 'ocean', 'action' => 'update'],
+            ['region_id' => 'ocean', 'action' => 'start', 'args' => ['--force']],
+            ['region_id' => 'ocean', 'action' => 'start', 'command' => 'whoami'],
+            ['region_id' => 'ocean', 'action' => 'start', 'script' => 'gaia_host'],
+        ] as $bad) {
+            $res = $this->request((int) $infoB['port'], ['op' => 'bsm.panel.action', 'token' => $tokB, ...$bad]);
+            self::assertArrayHasKey('error', $res->header, 'expected refusal for ' . json_encode($bad));
+        }
+
+        // Local IPC queue flow including wake -> thaw mapping and bsm.reply acceptance.
+        $queued = $this->request((int) $infoB['port'], [
+            'op' => 'bsm.panel.action',
+            'token' => $tokB,
+            'region_id' => 'ocean',
+            'action' => 'wake',
+        ]);
+        self::assertTrue($queued->header['ok'] ?? false);
+        self::assertTrue($queued->header['queued'] ?? false);
+        self::assertSame('wake', $queued->header['action']);
+        self::assertSame('ocean', $queued->header['region_id']);
+        $reqId = (string) $queued->header['request_id'];
+
+        $next = $this->request((int) $infoB['port'], ['op' => 'bsm.next', 'token' => $tokB, 'timeout_ms' => 500]);
+        self::assertTrue($next->header['ok'] ?? false);
+        self::assertSame($reqId, $next->header['request']['request_id']);
+        self::assertSame(['thaw', '--region', 'ocean'], $next->header['request']['args']);
+        self::assertSame('shard_group', $next->header['request']['script']);
+
+        $replied = $this->request((int) $infoB['port'], [
+            'op' => 'bsm.reply',
+            'token' => $tokB,
+            'request_id' => $reqId,
+            'ok' => true,
+            'exit' => 0,
+        ]);
+        self::assertTrue($replied->header['ok'] ?? false);
+
+        // Remote bsm.panel.action refused when peer holds only observe.
+        $denied = $this->request((int) $infoA['port'], [
+            'op' => 'bsm.panel.action',
+            'token' => $tokA,
+            'peer' => $idB->peerId,
+            'region_id' => 'ocean',
+            'action' => 'restart',
+        ]);
+        self::assertArrayHasKey('error', $denied->header);
+
+        // Grant lifecycle scope and verify remote bsm.panel.action queues with trusted scopes.
+        $trustB->trust($idA->publicKey, 'node-a', [CapabilityScope::Observe, CapabilityScope::Lifecycle]);
+        $remoteQueued = $this->request((int) $infoA['port'], [
+            'op' => 'bsm.panel.action',
+            'token' => $tokA,
+            'peer' => $idB->peerId,
+            'region_id' => 'ocean',
+            'action' => 'restart',
+        ]);
+        self::assertTrue($remoteQueued->header['ok'] ?? false);
+        self::assertTrue($remoteQueued->header['queued'] ?? false);
+        self::assertSame('restart', $remoteQueued->header['action']);
+
+        $remoteNext = $this->request((int) $infoB['port'], ['op' => 'bsm.next', 'token' => $tokB, 'timeout_ms' => 500]);
+        self::assertSame($idA->peerId, $remoteNext->header['request']['peer_id']);
+        self::assertSame(['restart', '--region', 'ocean'], $remoteNext->header['request']['args']);
+        self::assertSame(['observe', 'lifecycle'], $remoteNext->header['request']['scopes']);
+
+        // Direct network call from revoked peer is refused.
+        $trustB->revoke($idA->peerId);
+        $revoked = $appB->panelActionNetwork(new Frame([
+            'op' => 'bsm.panel.action',
+            'region_id' => 'ocean',
+            'action' => 'stop',
+        ]), $idA->peerId);
+        self::assertArrayHasKey('error', $revoked->header);
+
+        $nodeA->stop();
+        $nodeB->stop();
+    }
+
+    public function testStorageSyncMarkerGatingPathTraversalSymlinkAndScopeRefusal(): void
+    {
+        $loop = Loop::get();
+        $storageRoot = $this->tempDir();
+        $outsideDir = $this->tempDir();
+        mkdir($storageRoot . DIRECTORY_SEPARATOR . 'savestream', 0700, true);
+        mkdir($storageRoot . DIRECTORY_SEPARATOR . 'records', 0700, true);
+        mkdir($outsideDir, 0700, true);
+        file_put_contents($outsideDir . DIRECTORY_SEPARATOR . 'secret.txt', 'outside-secret');
+
+        $payload = str_repeat('chunk-data-', 100);
+        file_put_contents($storageRoot . DIRECTORY_SEPARATOR . 'savestream' . DIRECTORY_SEPARATOR . 'a.sav', $payload);
+        file_put_contents($storageRoot . DIRECTORY_SEPARATOR . 'savestream' . DIRECTORY_SEPARATOR . 'b.sav', $payload);
+
+        $state = $this->tempDir();
+        $node = Node::localOnly(new EnvDoctor([]), $loop);
+        $app = MeshApp::register($node, new PersistentNodeState($state), hostId: 'box1', storageRoot: $storageRoot);
+        $info = (new IpcService($node, $state))->start();
+        $tok = trim((string) file_get_contents($state . DIRECTORY_SEPARATOR . 'ipc-token'));
+        $port = (int) $info['port'];
+
+        // savestream enforces save_complete.txt automatically.
+        $missingPlan = $this->request($port, [
+            'op' => 'bsm.storage.sync',
+            'token' => $tok,
+            'scope' => 'savestream',
+            'direction' => 'plan',
+        ]);
+        self::assertTrue($missingPlan->header['ok'] ?? false);
+        self::assertFalse($missingPlan->header['ready'] ?? true);
+        self::assertSame('save_complete.txt', $missingPlan->header['missing_marker']);
+
+        $missingPush = $this->request($port, [
+            'op' => 'bsm.storage.sync',
+            'token' => $tok,
+            'scope' => 'savestream',
+            'direction' => 'push',
+        ]);
+        self::assertFalse($missingPush->header['ok'] ?? true);
+        self::assertFalse($missingPush->header['ready'] ?? true);
+        self::assertSame('save_complete.txt', $missingPush->header['missing_marker']);
+
+        // Add save_complete.txt and verify SHA-256 chunk planning and dedupe.
+        file_put_contents($storageRoot . DIRECTORY_SEPARATOR . 'savestream' . DIRECTORY_SEPARATOR . 'save_complete.txt', 'done');
+        $readyPlan = $this->request($port, [
+            'op' => 'bsm.storage.sync',
+            'token' => $tok,
+            'scope' => 'savestream',
+            'direction' => 'plan',
+        ]);
+        self::assertTrue($readyPlan->header['ok'] ?? false);
+        self::assertTrue($readyPlan->header['ready'] ?? false);
+        self::assertSame(3, $readyPlan->header['files_count']);
+        self::assertSame(strlen($payload) * 2 + 4, $readyPlan->header['total_bytes']);
+        self::assertSame(strlen($payload), $readyPlan->header['deduped_bytes']);
+        self::assertSame(0, $readyPlan->header['bytes_transferred']);
+        self::assertStringStartsWith('chk-', (string) $readyPlan->header['checkpoint_id']);
+        self::assertSame('measured', $readyPlan->header['provenance']);
+
+        // Stricter custom marker overrides save_complete.txt.
+        $customMissing = $this->request($port, [
+            'op' => 'bsm.storage.sync',
+            'token' => $tok,
+            'scope' => 'savestream',
+            'direction' => 'plan',
+            'required_marker' => 'verified.ok',
+        ]);
+        self::assertFalse($customMissing->header['ready'] ?? true);
+        self::assertSame('verified.ok', $customMissing->header['missing_marker']);
+
+        // Reject invalid scope, direction, rel_path traversal, absolute path, and backslash.
+        foreach ([
+            ['scope' => 'secrets', 'direction' => 'plan'],
+            ['scope' => 'records', 'direction' => 'delete'],
+            ['scope' => 'records', 'direction' => 'plan', 'rel_path' => '../outside'],
+            ['scope' => 'records', 'direction' => 'plan', 'rel_path' => 'sub/../../outside'],
+            ['scope' => 'records', 'direction' => 'plan', 'rel_path' => '/etc/passwd'],
+            ['scope' => 'records', 'direction' => 'plan', 'rel_path' => 'C:/windows/win.ini'],
+            ['scope' => 'records', 'direction' => 'plan', 'rel_path' => 'a\\b'],
+            ['scope' => 'records', 'direction' => 'plan', 'required_marker' => '../evil'],
+            ['scope' => 'records', 'direction' => 'plan', 'checkpoint_id' => '../bad'],
+        ] as $bad) {
+            $res = $this->request($port, ['op' => 'bsm.storage.sync', 'token' => $tok, ...$bad]);
+            self::assertArrayHasKey('error', $res->header, 'expected refusal for ' . json_encode($bad));
+        }
+
+        // Symlink inside scope dir is rejected.
+        $linkPath = $storageRoot . DIRECTORY_SEPARATOR . 'records' . DIRECTORY_SEPARATOR . 'escape.txt';
+        if (@symlink($outsideDir . DIRECTORY_SEPARATOR . 'secret.txt', $linkPath)) {
+            $symRes = $this->request($port, [
+                'op' => 'bsm.storage.sync',
+                'token' => $tok,
+                'scope' => 'records',
+                'direction' => 'plan',
+                'rel_path' => 'escape.txt',
+            ]);
+            self::assertArrayHasKey('error', $symRes->header);
+            $symScan = $this->request($port, [
+                'op' => 'bsm.storage.sync',
+                'token' => $tok,
+                'scope' => 'records',
+                'direction' => 'plan',
+            ]);
+            self::assertArrayHasKey('error', $symScan->header);
+        }
+
+        // R3 control scope check.
+        $peerId = DeviceIdentity::generate();
+        $node->trustStore->trust($peerId->publicKey, 'obs-only', [CapabilityScope::Observe, CapabilityScope::Lifecycle]);
+        $deniedNet = $app->storageSyncNetwork(new Frame([
+            'op' => 'bsm.storage.sync',
+            'scope' => 'savestream',
+            'direction' => 'plan',
+        ]), $peerId->peerId);
+        self::assertArrayHasKey('error', $deniedNet->header);
+
+        $node->trustStore->trust($peerId->publicKey, 'ctrl-peer', [CapabilityScope::Control]);
+        $allowedNet = $app->storageSyncNetwork(new Frame([
+            'op' => 'bsm.storage.sync',
+            'scope' => 'savestream',
+            'direction' => 'plan',
+        ]), $peerId->peerId);
+        self::assertTrue($allowedNet->header['ok'] ?? false);
+        self::assertTrue($allowedNet->header['ready'] ?? false);
+
+        // Verify custom storage sync handler delegation and automatic save_complete.txt marker.
+        $seenParams = null;
+        $handlerState = $this->tempDir();
+        $handlerNode = Node::localOnly(new EnvDoctor([]), $loop);
+        $handlerApp = MeshApp::register(
+            $handlerNode,
+            new PersistentNodeState($handlerState),
+            storageSyncHandler: static function (array $params) use (&$seenParams): array {
+                $seenParams = $params;
+
+                return [
+                    'ok' => true,
+                    'ready' => true,
+                    'checkpoint_id' => 'chk-handler-1',
+                    'files_count' => 2,
+                    'total_bytes' => 512,
+                    'bytes_transferred' => 256,
+                    'deduped_bytes' => 256,
+                    'provenance' => 'simulated',
+                ];
+            },
+            storageRoot: $storageRoot,
+        );
+        $delegated = $handlerApp->storageSyncIpc(new Frame([
+            'op' => 'bsm.storage.sync',
+            'scope' => 'savestream',
+            'direction' => 'push',
+            'target_peer' => 'peer-box2',
+        ]));
+        self::assertTrue($delegated->header['ok'] ?? false);
+        self::assertSame('chk-handler-1', $delegated->header['checkpoint_id']);
+        self::assertSame('save_complete.txt', $seenParams['required_marker'] ?? null);
+        self::assertSame('peer-box2', $seenParams['target_peer'] ?? null);
+
+        $node->stop();
+        $handlerNode->stop();
     }
 
     private function tempDir(): string

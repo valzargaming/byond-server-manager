@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Valzargaming\BsmMesh;
 
+use Closure;
 use InvalidArgumentException;
 use React\EventLoop\TimerInterface;
 use React\Promise\Deferred;
@@ -29,22 +30,35 @@ final class MeshApp
 {
     public const string VERSION = '0.1.0';
     public const string SCHEMA = 'bsm.mesh.v1';
+    public const string PANEL_SCHEMA = 'bsm.panel.v1';
 
     private const array ALLOWED_SCOPES = ['observe', 'lifecycle', 'control'];
     private const array ALLOWED_TUNNEL_PURPOSES = ['game', 'transfer', 'doorman', 'relay_control'];
     private const array ALLOWED_PROVENANCES = ['measured', 'simulated', 'untested'];
     private const array ALLOWED_SCRIPTS = ['shard_group', 'gaia_host', 'transfer_agent'];
+    private const array ALLOWED_PANEL_ACTIONS = ['start', 'stop', 'restart', 'wake'];
+    private const array PANEL_ACTION_FORBIDDEN_KEYS = ['args', 'script', 'command', 'cmd', 'flags', 'argv', 'shell'];
+    private const array ALLOWED_STORAGE_SCOPES = ['records', 'front_door', 'savestream', 'builds'];
+    private const array ALLOWED_STORAGE_DIRECTIONS = ['plan', 'push', 'pull'];
+    private const string DEFAULT_SAVESTREAM_MARKER = 'save_complete.txt';
+    private const int STORAGE_CHUNK_SIZE = 65536;
+    private const int MAX_QUEUED_ACTIONS = 1024;
     private const array FORBIDDEN_FLAGS = [
         '--config', '--store', '--peer-store', '--peer-url', '--peer-token-file',
         '--root', '--force', '--skip-countdown', '--unsaved',
     ];
     private const string PEER_ID_PATTERN = '/^[A-Za-z0-9._-]{1,64}$/D';
+    private const string REGION_ID_PATTERN = '/^[A-Za-z0-9._-]{1,64}$/D';
+    private const string MARKER_NAME_PATTERN = '/^[A-Za-z0-9._-]{1,128}$/D';
     private const string REQUEST_ID_PATTERN = '/^[A-Za-z0-9._-]{1,128}$/D';
     private const int MAX_ARGS = 16;
 
     private readonly ?PersistentNodeState $state;
     private readonly TunnelClient $tunnels;
     private readonly ?string $hostId;
+    private readonly ?Closure $panelSnapshotProvider;
+    private readonly ?Closure $storageSyncHandler;
+    private readonly ?string $storageRoot;
 
     /** @var array<string, array{token: PairingToken, scopes: list<CapabilityScope>, expires_unix: int}> */
     private array $pendingOffers = [];
@@ -59,8 +73,12 @@ final class MeshApp
     private array $queue = [];
     /** @var list<array{deferred: Deferred<Frame>, timer: TimerInterface}> */
     private array $waiters = [];
-    /** @var array<string, array{deferred: Deferred<Frame>, timer: TimerInterface}> */
+    /** @var array<string, array{deferred: Deferred<Frame>, timer: TimerInterface, is_status?: bool}> */
     private array $pendingInvokes = [];
+    /** @var array<string, true> */
+    private array $queuedActions = [];
+    /** @var list<array<string, mixed>> */
+    private array $cachedPanelRegions = [];
 
     /**
      * @var array<string, array{
@@ -77,11 +95,18 @@ final class MeshApp
      */
     private array $tunnelSpecs = [];
 
+    /**
+     * @param (callable(): array<string, mixed>)|null $panelSnapshotProvider
+     * @param (callable(array<string, mixed>): array<string, mixed>)|null $storageSyncHandler
+     */
     public function __construct(
         private readonly Node $node,
         ?PersistentNodeState $state = null,
         ?TunnelClient $tunnels = null,
         ?string $hostId = null,
+        ?callable $panelSnapshotProvider = null,
+        ?callable $storageSyncHandler = null,
+        ?string $storageRoot = null,
     ) {
         $this->state = $state;
         $this->tunnels = $tunnels ?? new TunnelClient($node->identity, $node->trustStore, $node->loop);
@@ -90,21 +115,36 @@ final class MeshApp
         $this->hostId = $trimmedHostId !== '' && preg_match(self::PEER_ID_PATTERN, $trimmedHostId) === 1
             ? $trimmedHostId
             : null;
+        $this->panelSnapshotProvider = $panelSnapshotProvider !== null ? $panelSnapshotProvider(...) : null;
+        $this->storageSyncHandler = $storageSyncHandler !== null ? $storageSyncHandler(...) : null;
+        $rawStorageRoot = $storageRoot ?? getenv('CIV13_STORAGE_ROOT');
+        $trimmedStorageRoot = is_string($rawStorageRoot) ? trim($rawStorageRoot) : '';
+        $this->storageRoot = $trimmedStorageRoot !== '' ? $trimmedStorageRoot : null;
         if ($this->state !== null) {
             $this->endpoints = $this->state->loadPeerEndpoints();
         }
     }
 
+    /**
+     * @param (callable(): array<string, mixed>)|null $panelSnapshotProvider
+     * @param (callable(array<string, mixed>): array<string, mixed>)|null $storageSyncHandler
+     */
     public static function register(
         Node $node,
         ?PersistentNodeState $state = null,
         ?TunnelClient $tunnels = null,
         ?string $hostId = null,
+        ?callable $panelSnapshotProvider = null,
+        ?callable $storageSyncHandler = null,
+        ?string $storageRoot = null,
     ): self {
-        $app = new self($node, $state, $tunnels, $hostId);
+        $app = new self($node, $state, $tunnels, $hostId, $panelSnapshotProvider, $storageSyncHandler, $storageRoot);
         $node->registerIpcOp('bsm.hello', $app->hello(...));
         $node->registerIpcOp('bsm.peers', $app->peers(...));
         $node->registerIpcOp('bsm.metrics', $app->metricsIpc(...));
+        $node->registerIpcOp('bsm.panel.snapshot', $app->panelSnapshotIpc(...));
+        $node->registerIpcOp('bsm.panel.action', $app->panelActionIpc(...));
+        $node->registerIpcOp('bsm.storage.sync', $app->storageSyncIpc(...));
         $node->registerIpcOp('bsm.pair.begin', $app->pairBegin(...));
         $node->registerIpcOp('bsm.pair.accept', $app->pairAccept(...));
         $node->registerIpcOp('bsm.revoke', $app->revoke(...));
@@ -115,6 +155,9 @@ final class MeshApp
         $node->registerIpcOp('bsm.tunnels', $app->handleTunnels(...));
 
         $node->registerNetworkOp('bsm.metrics', CapabilityScope::Observe, $app->metricsNetwork(...));
+        $node->registerNetworkOp('bsm.panel.snapshot', CapabilityScope::Observe, $app->panelSnapshotNetwork(...));
+        $node->registerNetworkOp('bsm.panel.action', CapabilityScope::Lifecycle, $app->panelActionNetwork(...));
+        $node->registerNetworkOp('bsm.storage.sync', CapabilityScope::Control, $app->storageSyncNetwork(...));
         $node->registerNetworkOp('bsm.invoke', self::resolveInvokeScope(...), $app->invokeNetwork(...));
         $node->onStop($app->shutdown(...));
 
@@ -329,6 +372,831 @@ final class MeshApp
         return round($float, $precision);
     }
 
+    /**
+     * Local or remote WAN operator panel snapshot (`bsm.panel.snapshot`).
+     * Local IPC callers may pass a sanitized `regions` array to update the cached snapshot.
+     *
+     * @return PromiseInterface<Frame>
+     */
+    public function panelSnapshotIpc(Frame $request): PromiseInterface
+    {
+        $peerId = $request->header['peer'] ?? null;
+        if ($peerId !== null && $peerId !== '' && $peerId !== $this->node->identity->peerId) {
+            if (!is_string($peerId) || preg_match(self::PEER_ID_PATTERN, $peerId) !== 1) {
+                return resolve(new Frame(['error' => 'invalid peer id']));
+            }
+            $peer = $this->node->trustStore->get($peerId);
+            if ($peer === null || $peer->revoked || $peer->isExpired()) {
+                return resolve(new Frame(['error' => 'peer is not trusted or has been revoked']));
+            }
+            $endpoints = $this->currentEndpoints();
+            if (!isset($endpoints[$peerId])) {
+                return resolve(new Frame(['error' => 'no endpoint configured for peer ' . $peerId]));
+            }
+            $timeoutMs = is_int($request->header['timeout_ms'] ?? null)
+                ? max(1000, min(30_000, $request->header['timeout_ms']))
+                : 5_000;
+            $client = new TcpTransportClient(
+                'tcp://' . $endpoints[$peerId],
+                $this->node->identity,
+                $this->node->trustStore,
+                $timeoutMs / 1000.0,
+                $this->node->loop,
+            );
+
+            return $client->sendFrame(new Frame(['op' => 'bsm.panel.snapshot']))->then(
+                function (Frame $reply) use ($peerId): Frame {
+                    $this->lastSeen[$peerId] = time();
+
+                    return $reply;
+                },
+                static fn (Throwable $e): Frame => new Frame([
+                    'ok' => false,
+                    'timed_out' => str_contains(strtolower($e->getMessage()), 'timed out'),
+                    'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+                ]),
+            );
+        }
+
+        if (array_key_exists('regions', $request->header)) {
+            $rawRegions = $request->header['regions'];
+            if (!is_array($rawRegions)) {
+                return resolve(new Frame(['error' => 'regions must be an array']));
+            }
+            $sanitized = [];
+            foreach ($rawRegions as $entry) {
+                if (!is_array($entry)) {
+                    return resolve(new Frame(['error' => 'each region entry must be an object']));
+                }
+                $clean = self::sanitizePanelRegion($entry);
+                if ($clean !== null) {
+                    $sanitized[] = $clean;
+                }
+            }
+            $this->cachedPanelRegions = $sanitized;
+        }
+
+        return resolve(new Frame($this->buildPanelSnapshot()));
+    }
+
+    /**
+     * Inbound R3 network handler for `bsm.panel.snapshot` (scope: `observe`).
+     * Network callers may only read; they cannot mutate cached panel state.
+     */
+    public function panelSnapshotNetwork(Frame $frame, string $remotePeerId): Frame
+    {
+        $peer = $this->node->trustStore->get($remotePeerId);
+        if ($peer === null || $peer->revoked || $peer->isExpired()) {
+            return new Frame(['error' => 'untrusted peer']);
+        }
+        $this->lastSeen[$remotePeerId] = time();
+
+        return new Frame($this->buildPanelSnapshot());
+    }
+
+    /**
+     * @return array{
+     *   ok: true,
+     *   schema: string,
+     *   host_id: ?string,
+     *   peer_id: string,
+     *   regions: list<array<string, mixed>>,
+     *   host_metrics: array<string, mixed>,
+     *   wan_ready: bool,
+     *   tunnels_active: int,
+     *   provenance: string
+     * }
+     */
+    private function buildPanelSnapshot(): array
+    {
+        $metrics = $this->buildMetrics();
+        $regions = $this->cachedPanelRegions;
+        $provenance = $metrics['provenance'];
+
+        if ($this->panelSnapshotProvider !== null) {
+            $provided = ($this->panelSnapshotProvider)();
+            if (is_array($provided)) {
+                if (is_array($provided['regions'] ?? null)) {
+                    $sanitized = [];
+                    foreach ($provided['regions'] as $entry) {
+                        if (is_array($entry)) {
+                            $clean = self::sanitizePanelRegion($entry);
+                            if ($clean !== null) {
+                                $sanitized[] = $clean;
+                            }
+                        }
+                    }
+                    $regions = $sanitized;
+                }
+                $rawProv = $provided['provenance'] ?? null;
+                if (is_string($rawProv) && in_array($rawProv, self::ALLOWED_PROVENANCES, true)) {
+                    $provenance = $rawProv;
+                }
+            }
+        }
+
+        $tunnelsActive = 0;
+        foreach ($this->tunnelSpecs as $spec) {
+            if ($spec['active']) {
+                $tunnelsActive++;
+            }
+        }
+
+        $wanReady = !$this->node->policy->isEmergencyStopped()
+            && ($this->node->isNetworkListening() || $this->node->policy->wanEnabled || $this->node->tunnelServerAddress() !== null);
+
+        return [
+            'ok' => true,
+            'schema' => self::PANEL_SCHEMA,
+            'host_id' => $this->hostId,
+            'peer_id' => $this->node->identity->peerId,
+            'regions' => $regions,
+            'host_metrics' => $metrics,
+            'wan_ready' => $wanReady,
+            'tunnels_active' => $tunnelsActive,
+            'provenance' => $provenance,
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $raw
+     * @return array<string, mixed>|null
+     */
+    private static function sanitizePanelRegion(array $raw): ?array
+    {
+        $id = $raw['id'] ?? $raw['region_id'] ?? null;
+        if (!is_string($id) || preg_match(self::REGION_ID_PATTERN, $id) !== 1 || str_contains($id, '..')) {
+            return null;
+        }
+        $clean = ['id' => $id];
+
+        $name = self::sanitizeShortText($raw['name'] ?? null, 64);
+        if ($name !== null) {
+            $clean['name'] = $name;
+        }
+        $rawRun = $raw['run'] ?? $raw['state'] ?? null;
+        if (is_string($rawRun)) {
+            $run = strtolower(trim($rawRun));
+            if (preg_match('/^[a-z0-9_-]{1,32}$/D', $run) === 1) {
+                $clean['run'] = $run;
+            }
+        }
+        $players = $raw['players'] ?? null;
+        if ($players === null) {
+            $clean['players'] = null;
+        } elseif (is_int($players) && $players >= 0) {
+            $clean['players'] = $players;
+        }
+        if (is_bool($raw['mainland'] ?? null)) {
+            $clean['mainland'] = $raw['mainland'];
+        }
+        $host = $raw['host'] ?? null;
+        if (is_string($host) && preg_match(self::PEER_ID_PATTERN, $host) === 1) {
+            $clean['host'] = $host;
+        }
+        $lastSave = self::sanitizeShortText($raw['last_save'] ?? $raw['lastSave'] ?? null, 64);
+        if ($lastSave !== null) {
+            $clean['last_save'] = $lastSave;
+        }
+        $build = self::sanitizeShortText($raw['build'] ?? null, 32);
+        if ($build !== null) {
+            $clean['build'] = $build;
+        }
+        $problemsCount = $raw['problems_count'] ?? null;
+        if (is_int($problemsCount) && $problemsCount >= 0) {
+            $clean['problems_count'] = $problemsCount;
+        } elseif (is_array($raw['problems'] ?? null)) {
+            $clean['problems_count'] = count($raw['problems']);
+        } else {
+            $clean['problems_count'] = 0;
+        }
+
+        return $clean;
+    }
+
+    private static function sanitizeShortText(mixed $value, int $maxLen): ?string
+    {
+        if (!is_string($value)) {
+            return null;
+        }
+        $sanitized = PrivacySanitizer::sanitizeString($value);
+        $stripped = preg_replace('/[\x00-\x1f\x7f]/', '', $sanitized);
+        if (!is_string($stripped)) {
+            return null;
+        }
+        $trimmed = trim($stripped);
+        if ($trimmed === '') {
+            return null;
+        }
+
+        return substr($trimmed, 0, $maxLen);
+    }
+
+    /**
+     * @param array<string, mixed> $decoded
+     */
+    private function updateCachedPanelFromStatus(array $decoded): void
+    {
+        if (is_array($decoded['regions'] ?? null)) {
+            $sanitized = [];
+            foreach ($decoded['regions'] as $entry) {
+                if (is_array($entry)) {
+                    $clean = self::sanitizePanelRegion($entry);
+                    if ($clean !== null) {
+                        $sanitized[] = $clean;
+                    }
+                }
+            }
+            if ($sanitized !== []) {
+                $this->cachedPanelRegions = $sanitized;
+            }
+
+            return;
+        }
+
+        $single = self::sanitizePanelRegion($decoded);
+        if ($single === null) {
+            return;
+        }
+        $updated = false;
+        foreach ($this->cachedPanelRegions as $idx => $existing) {
+            if (($existing['id'] ?? null) === $single['id']) {
+                $this->cachedPanelRegions[$idx] = $single;
+                $updated = true;
+                break;
+            }
+        }
+        if (!$updated) {
+            $this->cachedPanelRegions[] = $single;
+        }
+    }
+
+    /**
+     * Allowlisted WAN operator panel action (`bsm.panel.action`).
+     * Validates `region_id` and `action` (`start`|`stop`|`restart`|`wake` only), checks policy,
+     * and queues locally for `bsm.next` (or forwards to a trusted remote peer when `peer` is set).
+     *
+     * @return PromiseInterface<Frame>
+     */
+    public function panelActionIpc(Frame $request): PromiseInterface
+    {
+        try {
+            $validated = self::validatePanelAction($request);
+        } catch (InvalidArgumentException $e) {
+            return resolve(new Frame(['error' => $e->getMessage()]));
+        }
+
+        $peerId = $request->header['peer'] ?? null;
+        if ($peerId !== null && $peerId !== '' && $peerId !== $this->node->identity->peerId) {
+            if (!is_string($peerId) || preg_match(self::PEER_ID_PATTERN, $peerId) !== 1) {
+                return resolve(new Frame(['error' => 'invalid peer id']));
+            }
+            $peer = $this->node->trustStore->get($peerId);
+            if ($peer === null || $peer->revoked || $peer->isExpired()) {
+                return resolve(new Frame(['error' => 'peer is not trusted or has been revoked']));
+            }
+            $endpoints = $this->currentEndpoints();
+            if (!isset($endpoints[$peerId])) {
+                return resolve(new Frame(['error' => 'no endpoint configured for peer ' . $peerId]));
+            }
+            $timeoutMs = is_int($request->header['timeout_ms'] ?? null)
+                ? max(1000, min(30_000, $request->header['timeout_ms']))
+                : 5_000;
+            $wireHeader = [
+                'op' => 'bsm.panel.action',
+                'region_id' => $validated['region_id'],
+                'action' => $validated['action'],
+            ];
+            if (($request->header['confirmed'] ?? false) === true) {
+                $wireHeader['confirmed'] = true;
+                if (is_string($request->header['receipt_id'] ?? null) && preg_match(self::REQUEST_ID_PATTERN, $request->header['receipt_id']) === 1) {
+                    $wireHeader['receipt_id'] = $request->header['receipt_id'];
+                }
+            }
+
+            $client = new TcpTransportClient(
+                'tcp://' . $endpoints[$peerId],
+                $this->node->identity,
+                $this->node->trustStore,
+                $timeoutMs / 1000.0,
+                $this->node->loop,
+            );
+
+            return $client->sendFrame(new Frame($wireHeader))->then(
+                function (Frame $reply) use ($peerId): Frame {
+                    $this->lastSeen[$peerId] = time();
+
+                    return $reply;
+                },
+                static fn (Throwable $e): Frame => new Frame([
+                    'ok' => false,
+                    'timed_out' => str_contains(strtolower($e->getMessage()), 'timed out'),
+                    'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+                ]),
+            );
+        }
+
+        $requestId = $this->enqueuePanelAction(
+            $validated,
+            $request,
+            $this->node->identity->peerId,
+            [CapabilityScope::Lifecycle->value],
+        );
+
+        return resolve(new Frame([
+            'ok' => true,
+            'action' => $validated['action'],
+            'region_id' => $validated['region_id'],
+            'queued' => true,
+            'request_id' => $requestId,
+        ]));
+    }
+
+    /**
+     * Inbound R3 network handler for `bsm.panel.action` (scope: `lifecycle`).
+     */
+    public function panelActionNetwork(Frame $frame, string $remotePeerId): Frame
+    {
+        $peer = $this->node->trustStore->get($remotePeerId);
+        if ($peer === null || $peer->revoked || $peer->isExpired()) {
+            return new Frame(['error' => 'untrusted peer']);
+        }
+        if (!in_array(CapabilityScope::Lifecycle, $peer->grantedScopes, true)) {
+            return new Frame(['error' => 'missing lifecycle scope']);
+        }
+        $this->lastSeen[$remotePeerId] = time();
+
+        try {
+            $validated = self::validatePanelAction($frame);
+        } catch (InvalidArgumentException $e) {
+            return new Frame(['error' => $e->getMessage()]);
+        }
+
+        $granted = array_values(array_map(static fn (CapabilityScope $s): string => $s->value, $peer->grantedScopes));
+        $requestId = $this->enqueuePanelAction($validated, $frame, $remotePeerId, $granted);
+
+        return new Frame([
+            'ok' => true,
+            'action' => $validated['action'],
+            'region_id' => $validated['region_id'],
+            'queued' => true,
+            'request_id' => $requestId,
+        ]);
+    }
+
+    /**
+     * @return array{region_id: string, action: string, verb: string, args: list<string>}
+     */
+    private static function validatePanelAction(Frame $frame): array
+    {
+        foreach (self::PANEL_ACTION_FORBIDDEN_KEYS as $forbiddenKey) {
+            if (array_key_exists($forbiddenKey, $frame->header)) {
+                throw new InvalidArgumentException('arbitrary args or commands are not allowed in bsm.panel.action');
+            }
+        }
+        $regionId = $frame->header['region_id'] ?? null;
+        if (!is_string($regionId) || preg_match(self::REGION_ID_PATTERN, $regionId) !== 1 || str_contains($regionId, '..')) {
+            throw new InvalidArgumentException('invalid region_id');
+        }
+        $action = $frame->header['action'] ?? null;
+        if (!is_string($action) || !in_array($action, self::ALLOWED_PANEL_ACTIONS, true)) {
+            throw new InvalidArgumentException('invalid panel action');
+        }
+
+        $verb = $action === 'wake' ? 'thaw' : $action;
+        $args = [$verb, '--region', $regionId];
+        $requiredScope = self::resolveInvokeScope(new Frame([
+            'script' => 'shard_group',
+            'region' => $regionId,
+            'args' => $args,
+        ]));
+        if ($requiredScope !== CapabilityScope::Lifecycle) {
+            throw new InvalidArgumentException('panel action must map to lifecycle scope');
+        }
+
+        return [
+            'region_id' => $regionId,
+            'action' => $action,
+            'verb' => $verb,
+            'args' => $args,
+        ];
+    }
+
+    /**
+     * @param array{region_id: string, action: string, verb: string, args: list<string>} $validated
+     * @param list<string> $grantedScopes
+     */
+    private function enqueuePanelAction(array $validated, Frame $frame, string $sourcePeerId, array $grantedScopes): string
+    {
+        $requestId = is_string($frame->header['request_id'] ?? null)
+            && preg_match(self::REQUEST_ID_PATTERN, $frame->header['request_id']) === 1
+            ? $frame->header['request_id']
+            : 'pnl-' . bin2hex(random_bytes(8));
+
+        $timeoutMs = is_int($frame->header['timeout_ms'] ?? null)
+            ? max(1000, min(300_000, $frame->header['timeout_ms']))
+            : 30_000;
+
+        $item = [
+            'request_id' => $requestId,
+            'peer_id' => $sourcePeerId,
+            'source' => 'bsm.panel.action',
+            'action' => $validated['action'],
+            'region_id' => $validated['region_id'],
+            'region' => $validated['region_id'],
+            'script' => 'shard_group',
+            'args' => $validated['args'],
+            'scopes' => $grantedScopes,
+            'confirmed' => ($frame->header['confirmed'] ?? false) === true,
+            'timeout_ms' => $timeoutMs,
+        ];
+        if (is_string($frame->header['receipt_id'] ?? null) && preg_match(self::REQUEST_ID_PATTERN, $frame->header['receipt_id']) === 1) {
+            $item['receipt_id'] = $frame->header['receipt_id'];
+        }
+
+        if (count($this->queuedActions) >= self::MAX_QUEUED_ACTIONS) {
+            array_shift($this->queuedActions);
+        }
+        $this->queuedActions[$requestId] = true;
+
+        if ($this->waiters !== []) {
+            $waiter = array_shift($this->waiters);
+            $this->node->loop->cancelTimer($waiter['timer']);
+            $waiter['deferred']->resolve(new Frame(['ok' => true, 'request' => $item]));
+        } else {
+            $this->queue[] = $item;
+        }
+
+        return $requestId;
+    }
+
+    /**
+     * Confined storage sync/planning op (`bsm.storage.sync`).
+     */
+    public function storageSyncIpc(Frame $request): Frame
+    {
+        return new Frame($this->executeStorageSync($request->header));
+    }
+
+    /**
+     * Inbound R3 network handler for `bsm.storage.sync` (scope: `control`).
+     */
+    public function storageSyncNetwork(Frame $frame, string $remotePeerId): Frame
+    {
+        $peer = $this->node->trustStore->get($remotePeerId);
+        if ($peer === null || $peer->revoked || $peer->isExpired()) {
+            return new Frame(['error' => 'untrusted peer']);
+        }
+        if (!in_array(CapabilityScope::Control, $peer->grantedScopes, true)) {
+            return new Frame(['error' => 'missing control scope']);
+        }
+        $this->lastSeen[$remotePeerId] = time();
+
+        return new Frame($this->executeStorageSync($frame->header));
+    }
+
+    /**
+     * @param array<string, mixed> $header
+     * @return array<string, mixed>
+     */
+    private function executeStorageSync(array $header): array
+    {
+        $scope = $header['scope'] ?? null;
+        if (!is_string($scope) || !in_array($scope, self::ALLOWED_STORAGE_SCOPES, true)) {
+            return ['error' => 'invalid storage scope'];
+        }
+        $direction = $header['direction'] ?? null;
+        if (!is_string($direction) || !in_array($direction, self::ALLOWED_STORAGE_DIRECTIONS, true)) {
+            return ['error' => 'invalid storage direction'];
+        }
+
+        $requiredMarker = null;
+        if (array_key_exists('required_marker', $header) && $header['required_marker'] !== null) {
+            if (!is_string($header['required_marker'])) {
+                return ['error' => 'invalid required_marker'];
+            }
+            $trimmedMarker = trim($header['required_marker']);
+            if ($trimmedMarker !== '') {
+                if (preg_match(self::MARKER_NAME_PATTERN, $trimmedMarker) !== 1 || str_contains($trimmedMarker, '..')) {
+                    return ['error' => 'invalid required_marker'];
+                }
+                $requiredMarker = $trimmedMarker;
+            }
+        }
+        if ($scope === 'savestream' && $requiredMarker === null) {
+            $requiredMarker = self::DEFAULT_SAVESTREAM_MARKER;
+        }
+
+        $targetPeer = null;
+        if (array_key_exists('target_peer', $header) && $header['target_peer'] !== null && $header['target_peer'] !== '') {
+            if (!is_string($header['target_peer']) || preg_match(self::PEER_ID_PATTERN, $header['target_peer']) !== 1) {
+                return ['error' => 'invalid target_peer'];
+            }
+            $targetPeer = $header['target_peer'];
+        }
+
+        $relPath = '';
+        if (array_key_exists('rel_path', $header) && $header['rel_path'] !== null) {
+            if (!is_string($header['rel_path'])) {
+                return ['error' => 'invalid rel_path'];
+            }
+            try {
+                $relPath = self::validateRelativeStoragePath($header['rel_path']);
+            } catch (InvalidArgumentException $e) {
+                return ['error' => $e->getMessage()];
+            }
+        }
+
+        $checkpointId = null;
+        if (array_key_exists('checkpoint_id', $header) && $header['checkpoint_id'] !== null && $header['checkpoint_id'] !== '') {
+            if (
+                !is_string($header['checkpoint_id'])
+                || preg_match(self::REQUEST_ID_PATTERN, $header['checkpoint_id']) !== 1
+                || str_contains($header['checkpoint_id'], '..')
+            ) {
+                return ['error' => 'invalid checkpoint_id'];
+            }
+            $checkpointId = $header['checkpoint_id'];
+        }
+
+        if ($this->storageSyncHandler !== null) {
+            $rawResult = ($this->storageSyncHandler)([
+                'scope' => $scope,
+                'direction' => $direction,
+                'required_marker' => $requiredMarker,
+                'target_peer' => $targetPeer,
+                'rel_path' => $relPath,
+                'checkpoint_id' => $checkpointId,
+                'storage_root' => $this->storageRoot,
+            ]);
+            if (!is_array($rawResult)) {
+                return ['error' => 'invalid storage sync handler result'];
+            }
+            $result = [
+                'ok' => (bool) ($rawResult['ok'] ?? false),
+                'scope' => $scope,
+                'direction' => $direction,
+                'ready' => (bool) ($rawResult['ready'] ?? false),
+                'checkpoint_id' => is_string($rawResult['checkpoint_id'] ?? null) ? $rawResult['checkpoint_id'] : $checkpointId,
+                'files_count' => is_int($rawResult['files_count'] ?? null) && $rawResult['files_count'] >= 0 ? $rawResult['files_count'] : 0,
+                'total_bytes' => is_int($rawResult['total_bytes'] ?? null) && $rawResult['total_bytes'] >= 0 ? $rawResult['total_bytes'] : 0,
+                'bytes_transferred' => is_int($rawResult['bytes_transferred'] ?? null) && $rawResult['bytes_transferred'] >= 0 ? $rawResult['bytes_transferred'] : 0,
+                'deduped_bytes' => is_int($rawResult['deduped_bytes'] ?? null) && $rawResult['deduped_bytes'] >= 0 ? $rawResult['deduped_bytes'] : 0,
+                'provenance' => is_string($rawResult['provenance'] ?? null) && in_array($rawResult['provenance'], self::ALLOWED_PROVENANCES, true)
+                    ? $rawResult['provenance']
+                    : 'untested',
+            ];
+            if (is_string($rawResult['missing_marker'] ?? null) && $rawResult['missing_marker'] !== '') {
+                $result['missing_marker'] = $rawResult['missing_marker'];
+            }
+            if (is_string($rawResult['error'] ?? null) && $rawResult['error'] !== '') {
+                $result['error'] = PrivacySanitizer::sanitizeString($rawResult['error']);
+            }
+
+            return $result;
+        }
+
+        return $this->planLocalStorageSync($scope, $direction, $requiredMarker, $relPath, $checkpointId);
+    }
+
+    private static function validateRelativeStoragePath(string $raw): string
+    {
+        if ($raw === '') {
+            return '';
+        }
+        if (preg_match('/[\x00\r\n]/', $raw) === 1) {
+            throw new InvalidArgumentException('invalid rel_path');
+        }
+        if (str_contains($raw, '\\') || preg_match('#^(?:[A-Za-z]:|/)#', $raw) === 1) {
+            throw new InvalidArgumentException('rel_path must be a relative POSIX path');
+        }
+        $segments = explode('/', $raw);
+        $clean = [];
+        foreach ($segments as $segment) {
+            if ($segment === '' || $segment === '.') {
+                continue;
+            }
+            if ($segment === '..') {
+                throw new InvalidArgumentException('rel_path must not contain parent traversal');
+            }
+            $clean[] = $segment;
+        }
+
+        return implode('/', $clean);
+    }
+
+    /**
+     * Local fallback SHA-256 chunk planner over the confined storage root when no
+     * external CheckpointSyncService handler is wired.
+     *
+     * @return array<string, mixed>
+     */
+    private function planLocalStorageSync(
+        string $scope,
+        string $direction,
+        ?string $requiredMarker,
+        string $relPath,
+        ?string $checkpointId,
+    ): array {
+        if ($this->storageRoot === null) {
+            $reply = [
+                'ok' => $direction === 'plan',
+                'scope' => $scope,
+                'direction' => $direction,
+                'ready' => false,
+                'checkpoint_id' => $checkpointId,
+                'files_count' => 0,
+                'total_bytes' => 0,
+                'bytes_transferred' => 0,
+                'deduped_bytes' => 0,
+                'provenance' => 'untested',
+            ];
+            if ($direction !== 'plan') {
+                $reply['error'] = 'storage root is not configured';
+            }
+
+            return $reply;
+        }
+
+        if (is_link($this->storageRoot)) {
+            return ['error' => 'symlinks are not allowed in storage sync path'];
+        }
+        $realRoot = realpath($this->storageRoot);
+        if ($realRoot === false || !is_dir($realRoot)) {
+            return ['error' => 'storage root does not exist'];
+        }
+
+        $scopeBase = $realRoot . DIRECTORY_SEPARATOR . $scope;
+        if (is_link($scopeBase)) {
+            return ['error' => 'symlinks are not allowed in storage sync path'];
+        }
+
+        $targetPath = $scopeBase;
+        if ($relPath !== '') {
+            foreach (explode('/', $relPath) as $segment) {
+                $targetPath .= DIRECTORY_SEPARATOR . $segment;
+                if (is_link($targetPath)) {
+                    return ['error' => 'symlinks are not allowed in storage sync path'];
+                }
+            }
+        }
+
+        if (file_exists($targetPath)) {
+            $realScopeBase = realpath($scopeBase);
+            $realTarget = realpath($targetPath);
+            if (
+                $realScopeBase === false
+                || $realTarget === false
+                || ($realTarget !== $realScopeBase && !str_starts_with($realTarget, $realScopeBase . DIRECTORY_SEPARATOR))
+            ) {
+                return ['error' => 'rel_path escapes confined storage root'];
+            }
+            $targetPath = $realTarget;
+        }
+
+        if ($requiredMarker !== null) {
+            $markerDir = is_file($targetPath) ? dirname($targetPath) : $targetPath;
+            $markerPath = $markerDir . DIRECTORY_SEPARATOR . $requiredMarker;
+            if (is_link($markerPath)) {
+                return ['error' => 'symlinks are not allowed in storage sync path'];
+            }
+            if (!is_file($markerPath)) {
+                return [
+                    'ok' => $direction === 'plan',
+                    'scope' => $scope,
+                    'direction' => $direction,
+                    'ready' => false,
+                    'checkpoint_id' => null,
+                    'files_count' => 0,
+                    'total_bytes' => 0,
+                    'bytes_transferred' => 0,
+                    'deduped_bytes' => 0,
+                    'missing_marker' => $requiredMarker,
+                    'provenance' => 'measured',
+                ];
+            }
+        }
+
+        if (!file_exists($targetPath)) {
+            return [
+                'ok' => true,
+                'scope' => $scope,
+                'direction' => $direction,
+                'ready' => true,
+                'checkpoint_id' => $checkpointId ?? ('chk-' . substr(hash('sha256', $scope . ':' . $relPath . ':empty'), 0, 16)),
+                'files_count' => 0,
+                'total_bytes' => 0,
+                'bytes_transferred' => 0,
+                'deduped_bytes' => 0,
+                'provenance' => 'measured',
+            ];
+        }
+
+        $files = [];
+        try {
+            $this->collectRegularFiles($targetPath, $targetPath, $files);
+        } catch (InvalidArgumentException $e) {
+            return ['error' => $e->getMessage()];
+        }
+        sort($files, SORT_STRING);
+
+        $baseDir = is_file($targetPath) ? dirname($targetPath) : $targetPath;
+        $manifest = [];
+        $seenChunks = [];
+        $totalBytes = 0;
+        $dedupedBytes = 0;
+        foreach ($files as $entry) {
+            $absPath = $entry === '.' ? $targetPath : $baseDir . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $entry);
+            $stream = @fopen($absPath, 'rb');
+            if (!is_resource($stream)) {
+                return ['error' => 'failed to read file in storage scope'];
+            }
+            $chunkHashes = [];
+            $fileSize = 0;
+            try {
+                while (!feof($stream)) {
+                    $chunk = fread($stream, self::STORAGE_CHUNK_SIZE);
+                    if ($chunk === false) {
+                        return ['error' => 'failed to read file in storage scope'];
+                    }
+                    if ($chunk === '') {
+                        break;
+                    }
+                    $len = strlen($chunk);
+                    $digest = hash('sha256', $chunk);
+                    $chunkHashes[] = $digest;
+                    $fileSize += $len;
+                    $totalBytes += $len;
+                    if (isset($seenChunks[$digest])) {
+                        $dedupedBytes += $len;
+                    } else {
+                        $seenChunks[$digest] = true;
+                    }
+                }
+            } finally {
+                fclose($stream);
+            }
+            $manifest[] = ['path' => $entry === '.' ? basename($targetPath) : $entry, 'size' => $fileSize, 'chunks' => $chunkHashes];
+        }
+
+        $effectiveCheckpoint = $checkpointId ?? ('chk-' . substr(hash('sha256', (string) json_encode($manifest, JSON_UNESCAPED_SLASHES)), 0, 16));
+
+        return [
+            'ok' => true,
+            'scope' => $scope,
+            'direction' => $direction,
+            'ready' => true,
+            'checkpoint_id' => $effectiveCheckpoint,
+            'files_count' => count($manifest),
+            'total_bytes' => $totalBytes,
+            'bytes_transferred' => 0,
+            'deduped_bytes' => $dedupedBytes,
+            'provenance' => 'measured',
+        ];
+    }
+
+    /**
+     * @param list<string> $files
+     */
+    private function collectRegularFiles(string $rootPath, string $currentPath, array &$files): void
+    {
+        if (is_link($currentPath)) {
+            throw new InvalidArgumentException('symlinks are not allowed in storage sync path');
+        }
+        if (is_file($currentPath)) {
+            if ($currentPath === $rootPath) {
+                $files[] = '.';
+            } else {
+                $rel = ltrim(str_replace(DIRECTORY_SEPARATOR, '/', substr($currentPath, strlen($rootPath))), '/');
+                $files[] = $rel;
+            }
+
+            return;
+        }
+        if (!is_dir($currentPath)) {
+            return;
+        }
+        $entries = @scandir($currentPath);
+        if (!is_array($entries)) {
+            throw new InvalidArgumentException('failed to scan storage scope directory');
+        }
+        foreach ($entries as $entry) {
+            if ($entry === '.' || $entry === '..') {
+                continue;
+            }
+            $child = $currentPath . DIRECTORY_SEPARATOR . $entry;
+            if (is_link($child)) {
+                throw new InvalidArgumentException('symlinks are not allowed in storage sync path');
+            }
+            if (is_dir($child)) {
+                $this->collectRegularFiles($rootPath, $child, $files);
+            } elseif (is_file($child)) {
+                $rel = ltrim(str_replace(DIRECTORY_SEPARATOR, '/', substr($child, strlen($rootPath))), '/');
+                $files[] = $rel;
+            }
+        }
+    }
+
     public function pairBegin(Frame $request): Frame
     {
         $scopes = self::parseScopes($request->header['scopes'] ?? null);
@@ -513,6 +1381,11 @@ final class MeshApp
         if (!is_string($requestId) || preg_match(self::REQUEST_ID_PATTERN, $requestId) !== 1) {
             return new Frame(['error' => 'invalid request_id']);
         }
+        if (isset($this->queuedActions[$requestId])) {
+            unset($this->queuedActions[$requestId]);
+
+            return new Frame(['ok' => true, 'request_id' => $requestId]);
+        }
         if (!isset($this->pendingInvokes[$requestId])) {
             return new Frame(['error' => 'unknown or expired request_id']);
         }
@@ -521,13 +1394,20 @@ final class MeshApp
         unset($this->pendingInvokes[$requestId]);
         $this->node->loop->cancelTimer($pending['timer']);
 
+        $ok = (bool) ($request->header['ok'] ?? false);
         $header = [
-            'ok' => (bool) ($request->header['ok'] ?? false),
+            'ok' => $ok,
             'exit' => is_int($request->header['exit'] ?? null) ? $request->header['exit'] : -1,
             'timed_out' => (bool) ($request->header['timed_out'] ?? false),
         ];
         if (is_string($request->header['control_line'] ?? null)) {
             $header['control_line'] = $request->header['control_line'];
+            if ($ok && ($pending['is_status'] ?? false)) {
+                $decoded = json_decode($request->header['control_line'], true);
+                if (is_array($decoded)) {
+                    $this->updateCachedPanelFromStatus($decoded);
+                }
+            }
         }
         if (is_string($request->header['stderr'] ?? null)) {
             $header['stderr'] = $request->header['stderr'];
@@ -657,7 +1537,8 @@ final class MeshApp
                 'error' => 'local launcher did not answer before timeout',
             ]));
         });
-        $this->pendingInvokes[$requestId] = ['deferred' => $deferred, 'timer' => $timer];
+        $isStatus = $item['script'] === 'shard_group' && (($item['args'][0] ?? null) === 'status');
+        $this->pendingInvokes[$requestId] = ['deferred' => $deferred, 'timer' => $timer, 'is_status' => $isStatus];
 
         if ($this->waiters !== []) {
             $waiter = array_shift($this->waiters);
@@ -826,6 +1707,7 @@ final class MeshApp
         $this->tunnels->closeAll();
         $this->tunnelSpecs = [];
         $this->queue = [];
+        $this->queuedActions = [];
 
         $waiters = $this->waiters;
         $this->waiters = [];
