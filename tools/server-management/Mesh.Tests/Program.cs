@@ -943,8 +943,11 @@ Console.WriteLine($"Mesh client tests passed ({assertions} assertions).");
         "TCP RM01 PairAccept preserves both distinct IPC token and pairing_token");
     CCheck((await ctrl.Revoke("peer-box2")).Ok && lastOp == "bsm.revoke", "revoke ok");
     CCheck((await ctrl.EmergencyStop("maintenance")).Ok && lastFields?["reason"]?.GetValue<string>() == "maintenance", "estop ok");
-    var synced = await ctrl.SyncTunnels([new MeshTunnelSpec("game", "ocean", "box2", "peer-box2", 1720, 1720)]);
-    CCheck(synced.Ok && synced.Value!.Count == 1 && synced.Value[0].Active && lastFields?["action"]?.GetValue<string>() == "sync", "tunnels sync ok");
+    var synced = await ctrl.SyncTunnels([
+        new MeshTunnelSpec("game", "ocean", "box2", "peer-box2", 1720, 1720),
+        new MeshTunnelSpec("relay_control", "relay", "box1", "peer-box1", 1751, 1751),
+    ]);
+    CCheck(synced.Ok && synced.Value!.Count == 1 && synced.Value[0].Active && lastFields?["action"]?.GetValue<string>() == "sync", "tunnels sync ok (including relay_control)");
     CCheck((await ctrl.Tunnels()).Ok, "tunnels list ok");
     await CThrowsAsync<ArgumentException>(() => ctrl.PairBegin(["admin"]), "bad scope rejected in PairBegin");
     await CThrowsAsync<ArgumentOutOfRangeException>(() => ctrl.PairBegin([MeshScopes.Observe], 5), "short TTL rejected");
