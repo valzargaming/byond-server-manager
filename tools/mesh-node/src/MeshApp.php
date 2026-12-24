@@ -31,7 +31,7 @@ final class MeshApp
     public const string SCHEMA = 'bsm.mesh.v1';
 
     private const array ALLOWED_SCOPES = ['observe', 'lifecycle', 'control'];
-    private const array ALLOWED_TUNNEL_PURPOSES = ['game', 'transfer', 'doorman'];
+    private const array ALLOWED_TUNNEL_PURPOSES = ['game', 'transfer', 'doorman', 'relay_control'];
     private const array ALLOWED_SCRIPTS = ['shard_group', 'gaia_host', 'transfer_agent'];
     private const array FORBIDDEN_FLAGS = [
         '--config', '--store', '--peer-store', '--peer-url', '--peer-token-file',
