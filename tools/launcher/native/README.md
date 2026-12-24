@@ -225,8 +225,8 @@ hosted. Launchers before 2.1 skip both keys, so schema 1 is unchanged.
 
 ### Mesh tab
 
-An optional `"mesh"` section in `host.json` adds a **Mesh** tab for BSM's local
-rigmesh sidecar (`tools/mesh-node`):
+An optional `"mesh"` section in `host.json` adds a **Mesh** tab for a local
+rigmesh sidecar (`bin/bsm-mesh`, shipped in a follow-up `tools/mesh-node` PR):
 
 ```json
 "mesh": {"enabled": true, "root": "D:/GitHub/byond-server-manager/tools/mesh-node",
