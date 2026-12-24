@@ -4,10 +4,11 @@
 declare(strict_types=1);
 
 // bsm-mesh: BYOND Server Manager's rigmesh node.
-//   bsm-mesh serve --state DIR [--listen 127.0.0.1:PORT]   run the node (the launcher starts this)
-//   bsm-mesh doctor                                        PHP and toolchain checks, one JSON object
-// serve writes DIR/ipc.json and DIR/ipc-token (rigmesh IpcService) and prints the ipc.json fields (never the
-// token) as one JSON line. It listens on 127.0.0.1 only; nothing is exposed to the network.
+//   bsm-mesh serve --state DIR [--listen 127.0.0.1:PORT]
+//                  [--network-listen HOST:PORT] [--tunnel-listen HOST:PORT] [--tunnel-ports CSV]
+//   bsm-mesh doctor
+// serve writes DIR/ipc.json and DIR/ipc-token (rigmesh IpcService) and prints the ipc.json fields
+// (never the token) as one JSON line. Networking stays off unless --network-listen or --tunnel-listen is passed.
 
 foreach ([__DIR__ . '/../vendor/autoload.php', __DIR__ . '/../../../autoload.php'] as $autoload) {
     if (is_file($autoload)) {
@@ -22,14 +23,20 @@ use Valgorithms\Rigmesh\Env\Toolchain\ComposerToolchainProvider;
 use Valgorithms\Rigmesh\Env\Toolchain\PhpToolchainProvider;
 use Valgorithms\Rigmesh\Env\Toolchain\ProcOpenCommandRunner;
 use Valgorithms\Rigmesh\Env\Toolchain\PythonToolchainProvider;
+use Valgorithms\Rigmesh\Hardware\Backend\PhpCpuBackend;
+use Valgorithms\Rigmesh\Hardware\HardwareRegistry;
 use Valgorithms\Rigmesh\Node;
+use Valgorithms\Rigmesh\PersistentNodeState;
+use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
+use Valgorithms\Rigmesh\Protocol\Framing\Frame;
 use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
+use Valgorithms\Rigmesh\Security\SharePolicy;
 use Valgorithms\Rigmesh\Service\IpcService;
 use Valzargaming\BsmMesh\MeshApp;
 
 function usage(): never
 {
-    fwrite(STDERR, "usage: bsm-mesh serve --state DIR [--listen 127.0.0.1:PORT] | bsm-mesh doctor\n");
+    fwrite(STDERR, "usage: bsm-mesh serve --state DIR [--listen 127.0.0.1:PORT] [--network-listen HOST:PORT] [--tunnel-listen HOST:PORT] [--tunnel-ports CSV] | bsm-mesh doctor\n");
     exit(2);
 }
 
@@ -52,35 +59,51 @@ if ($command !== 'serve') {
 
 $state = null;
 $listen = '127.0.0.1:0';
+$networkListen = null;
+$tunnelListen = null;
+$tunnelPorts = [];
 for ($i = 2; $i < $argc; $i++) {
     $arg = $argv[$i];
-    if ($arg === '--state' || $arg === '--listen') {
+    $key = null;
+    $value = null;
+    if (in_array($arg, ['--state', '--listen', '--network-listen', '--tunnel-listen', '--tunnel-ports'], true)) {
+        $key = $arg;
         $value = $argv[++$i] ?? null;
-        if ($value === null || $value === '') {
-            usage();
-        }
-        if ($arg === '--state') {
-            if ($state !== null) {
-                usage();
+    } else {
+        foreach (['--state=', '--listen=', '--network-listen=', '--tunnel-listen=', '--tunnel-ports='] as $prefix) {
+            if (str_starts_with($arg, $prefix)) {
+                $key = rtrim($prefix, '=');
+                $value = substr($arg, strlen($prefix));
+                break;
             }
-            $state = $value;
-        } else {
-            $listen = $value;
         }
-    } elseif (str_starts_with($arg, '--state=')) {
-        $value = substr($arg, 8);
-        if ($state !== null || $value === '') {
+    }
+    if ($key === null || $value === null || $value === '') {
+        usage();
+    }
+    if ($key === '--state') {
+        if ($state !== null) {
             usage();
         }
         $state = $value;
-    } elseif (str_starts_with($arg, '--listen=')) {
-        $value = substr($arg, 9);
-        if ($value === '') {
-            usage();
-        }
+    } elseif ($key === '--listen') {
         $listen = $value;
-    } else {
-        usage();
+    } elseif ($key === '--network-listen') {
+        $networkListen = $value;
+    } elseif ($key === '--tunnel-listen') {
+        $tunnelListen = $value;
+    } elseif ($key === '--tunnel-ports') {
+        foreach (explode(',', $value) as $part) {
+            $trimmed = trim($part);
+            if ($trimmed === '' || ctype_digit($trimmed) === false) {
+                usage();
+            }
+            $port = (int) $trimmed;
+            if ($port < 1024 || $port > 65535) {
+                usage();
+            }
+            $tunnelPorts[] = $port;
+        }
     }
 }
 if ($state === null || $state === '') {
@@ -88,8 +111,36 @@ if ($state === null || $state === '') {
 }
 
 try {
-    $node = Node::localOnly($doctor);
-    MeshApp::register($node);
+    $persistentState = new PersistentNodeState($state);
+    $identity = $persistentState->loadOrCreateIdentity();
+    $trustStore = $persistentState->loadTrustStore();
+    $networkEnabled = $networkListen !== null || $tunnelListen !== null;
+    $policy = $networkEnabled
+        ? new SharePolicy(
+            networkEnabled: true,
+            enabledScopes: [CapabilityScope::Observe, CapabilityScope::Lifecycle, CapabilityScope::Control],
+        )
+        : SharePolicy::localOnly();
+
+    $node = new Node(
+        doctor: $doctor,
+        hardware: new HardwareRegistry([new PhpCpuBackend()]),
+        identity: $identity,
+        trustStore: $trustStore,
+        policy: $policy,
+    );
+    MeshApp::register($node, $persistentState);
+
+    if ($networkListen !== null) {
+        $node->startNetworkListener(
+            static fn (Frame $frame): Frame => new Frame(['error' => 'unsupported op: ' . (string) ($frame->header['op'] ?? '')]),
+            $networkListen,
+        );
+    }
+    if ($tunnelListen !== null) {
+        $node->startTunnelServer($tunnelPorts, $tunnelListen);
+    }
+
     $service = new IpcService($node, $state, $listen);
     $info = $service->start();
 } catch (Throwable $e) {
@@ -104,6 +155,13 @@ $node->onStop(static function () use ($node): void {
     });
 });
 
-echo json_encode(['ok' => true, 'bsm_mesh' => MeshApp::VERSION, ...$info], JSON_UNESCAPED_SLASHES) . PHP_EOL;
+$ready = ['ok' => true, 'bsm_mesh' => MeshApp::VERSION, ...$info];
+if ($node->networkAddress() !== null) {
+    $ready['network_address'] = $node->networkAddress();
+}
+if ($node->tunnelServerAddress() !== null) {
+    $ready['tunnel_address'] = $node->tunnelServerAddress();
+}
+echo json_encode($ready, JSON_UNESCAPED_SLASHES) . PHP_EOL;
 Loop::run();
 exit(0);

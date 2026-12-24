@@ -2,7 +2,7 @@
 
 `tools/mesh-node` is BYOND Server Manager's local [rigmesh](https://github.com/Valgorithms/rigmesh) sidecar (`bin/bsm-mesh`). The Civ13 launcher starts it when `host.json` enables `"mesh"` and talks to it over loopback RM01 IPC (`127.0.0.1` only).
 
-In this first slice, networking stays off (`Node::localOnly`): no peer listener is opened, no pairing happens, and the node has no authority to start or stop game servers. Servers continue to start and stop only through the launcher.
+By default networking stays off (`SharePolicy::localOnly()`): no peer listener is opened unless `--network-listen` or `--tunnel-listen` is explicitly passed. The node never starts or stops game servers directly; remote actions are scope-checked and queued for the owning launcher's `bsm.next` worker.
 
 ## Requirements and setup
 
@@ -14,7 +14,7 @@ cd tools/mesh-node
 composer install
 ```
 
-This package depends on `Valgorithms/rigmesh` changes adding `Node::registerIpcOp()` and `Valgorithms\Rigmesh\Service\IpcService` (`rigmesh serve`). Until those changes land on `Valgorithms/rigmesh` `master`, `composer install` from GitHub will not resolve them; tests run locally against the upstream `ipc-ops-serve` commit (`2777a66`).
+This package depends on `Valgorithms/rigmesh` changes adding R1 (`Node::registerIpcOp()`, `Valgorithms\Rigmesh\Service\IpcService`), R3 (`Node::registerNetworkOp()`), and R6 (`Valgorithms\Rigmesh\Tunnel\TunnelServer` / `TunnelClient`). Until those land on `Valgorithms/rigmesh` `master`, `composer install` from GitHub will not resolve them (and `mesh-node` CI stays red until then).
 
 ## `host.json` configuration
 
@@ -37,20 +37,27 @@ This package depends on `Valgorithms/rigmesh` changes adding `Node::registerIpcO
 
 ## Commands
 
-- `php bin/bsm-mesh serve --state <dir> [--listen 127.0.0.1:PORT]` - runs the loopback IPC node, writes `<dir>/ipc.json` and `<dir>/ipc-token`, and prints one JSON line describing `ipc.json` (never the token).
+- `php bin/bsm-mesh serve --state <dir> [--listen 127.0.0.1:PORT] [--network-listen HOST:PORT] [--tunnel-listen HOST:PORT] [--tunnel-ports CSV]` - runs the loopback IPC node with persistent identity/trust in `<dir>`, writes `<dir>/ipc.json` and `<dir>/ipc-token`, and prints one JSON line describing `ipc.json` (never the token).
 - `php bin/bsm-mesh doctor` - prints the `rigmesh.env.doctor.v1` toolchain report as JSON.
 
 ## Registered IPC operations
 
-- `bsm.hello` - returns sanitized node info (`schema: bsm.mesh.v1`, `version`, `peer_id`, `os_env`, `php_version`, `network_exposed`). No host names, IP addresses, or filesystem paths are returned.
+- `bsm.hello` - sanitized node info (`schema: bsm.mesh.v1`, `version: 0.1.0`, `peer_id`, `os_env`, `php_version`, `network_exposed`, optional `network_address` / `tunnel_address`).
+- `bsm.peers` - non-revoked peers from `TrustStore` with granted scopes and saved endpoint metadata.
+- `bsm.pair.begin` / `bsm.pair.accept` - single-use, TTL-bounded pairing token flow persisting trust and peer endpoints via `PersistentNodeState`.
+- `bsm.revoke` - revokes a peer, persists trust, and closes any tunnels targeting that peer.
+- `bsm.estop` - calls `Node::panicKill()`, closes all tunnels, and clears/fails pending `bsm.next` and `bsm.invoke` queues.
+- `bsm.next` / `bsm.reply` - long-poll queue for the launcher's `MeshActionWorker`.
+- `bsm.invoke` - outbound IPC forwarding via `TcpTransportClient` and inbound R3 network op (`Node::registerNetworkOp('bsm.invoke', ...)`) enforcing `MeshActionPolicy` verb-to-scope checks and forbidden-flag rejection.
+- `bsm.tunnels` - lists or reconciles (`action: "sync"`) loopback-only `TunnelClient` forwards (`game`, `transfer`, `doorman`, ports `1024..65535`).
 
 Built-in rigmesh operations (`status`, `inventory`, `doctor`, `shutdown`) remain available over the same authenticated loopback connection.
 
 ## Security notes
 
-- The IPC listener binds strictly to `127.0.0.1` and requires the random 64-hex token stored in `<launcher data>/mesh/ipc-token` (owner-only mode `0600` on non-Windows; user-profile ACL under `%LOCALAPPDATA%\Civ13\mesh` on Windows).
-- `ipc.json` and `ipc-token` are deleted on clean shutdown.
-- Do not commit `ipc.json`, `ipc-token`, or host-specific `host.json` files.
+- The IPC listener and all `TunnelClient` forwards bind strictly to `127.0.0.1`.
+- `ipc.json` and `ipc-token` are deleted on clean shutdown, and `Node::onStop()` closes all tunnels and cancels pending timers/deferreds.
+- Do not commit `ipc.json`, `ipc-token`, `identity.json`, `trust.json`, `peers.json`, or host-specific `host.json` files.
 
 ## Tests
 
