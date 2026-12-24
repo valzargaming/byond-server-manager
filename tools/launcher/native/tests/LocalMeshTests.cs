@@ -296,22 +296,24 @@ static class LocalMeshTests {
 
         // Windows with old host PHP downloads pinned portable PHP, verifies receipt + php.ini, then reuses cache.
         var ensureState = Path.Combine(dir, "ens-win");
+        var ensureExe = MeshPhpInstaller.ExecutablePath(ensureState, testPin);
         var ensureWin = await LocalMesh.EnsurePhp(on.Mesh! with { Php = null }, bot, ensureState, testPin,
-            run: step => step.FileName == botPhp ? (0, "{\"version\":\"8.3.0\",\"sodium\":true}\n") : (0, "{\"version\":\"8.6.1\",\"sodium\":true}\n"),
+            run: step => step.FileName == ensureExe ? (0, "{\"version\":\"8.6.1\",\"sodium\":true}\n") : (0, "{\"version\":\"8.3.0\",\"sodium\":true}\n"),
             download: FakePortableDownload, isWindows: true);
         Require(ensureWin is { Chosen.Suitable: true, Chosen.Source: "portable PHP 8.6.1", Downloaded: true } && dlCount == 1
             && File.ReadAllText(Path.Combine(Path.GetDirectoryName(ensureWin.Chosen!.Path)!, "php.ini")).Contains("extension=sodium"),
-            "Windows fallback downloads and probes portable PHP");
+            $"Windows fallback downloads and probes portable PHP (got {ensureWin.Chosen?.Source}, downloaded={ensureWin.Downloaded}, dl={dlCount})");
         var ensureCached = await LocalMesh.EnsurePhp(on.Mesh! with { Php = null }, bot, ensureState, testPin,
-            run: step => step.FileName == botPhp ? (0, "{\"version\":\"8.3.0\",\"sodium\":true}\n") : (0, "{\"version\":\"8.6.1\",\"sodium\":true}\n"),
+            run: step => step.FileName == ensureExe ? (0, "{\"version\":\"8.6.1\",\"sodium\":true}\n") : (0, "{\"version\":\"8.3.0\",\"sodium\":true}\n"),
             download: FakePortableDownload, isWindows: true);
         Require(ensureCached is { Chosen.Suitable: true, Chosen.Source: "portable PHP 8.6.1", Downloaded: false } && dlCount == 1,
             "second EnsurePhp reuses cached portable PHP without downloading");
 
         // If downloaded PHP fails probe (e.g. missing VC++ runtime / sodium), return null with failure in Tried.
         var failState = Path.Combine(dir, "ens-fail");
+        var failExe = MeshPhpInstaller.ExecutablePath(failState, testPin);
         var ensureFail = await LocalMesh.EnsurePhp(on.Mesh! with { Php = null }, bot, failState, testPin,
-            run: step => step.FileName == botPhp ? (0, "{\"version\":\"8.3.0\",\"sodium\":true}\n") : (0, "{\"version\":\"8.6.1\",\"sodium\":false}\n"),
+            run: step => step.FileName == failExe ? (0, "{\"version\":\"8.6.1\",\"sodium\":false}\n") : (0, "{\"version\":\"8.3.0\",\"sodium\":true}\n"),
             download: FakePortableDownload, isWindows: true);
         Require(ensureFail is { Chosen: null, Downloaded: true } && ensureFail.Tried.Last().Problem!.Contains("sodium"),
             "unsuitable downloaded PHP reported cleanly");
