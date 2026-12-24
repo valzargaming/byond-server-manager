@@ -1137,6 +1137,104 @@ Console.WriteLine($"Mesh client tests passed ({assertions} assertions).");
     Console.WriteLine($"Mesh config and control client tests passed ({cfgAssertions} assertions).");
 }
 
+// ---- Delegation helpers (DelegateOp, TranslateViaMesh, RenderViewViaMesh, DelegateBuild) ----
+{
+    var delAssertions = 0;
+    void DCheck(bool cond, string name) { delAssertions++; if (!cond) throw new Exception("Delegation failed: " + name); }
+    async Task DThrowsAsync<T>(Func<Task> action, string name) where T : Exception {
+        try { await action(); } catch (T) { delAssertions++; return; }
+        throw new Exception("Delegation failed (no " + typeof(T).Name + "): " + name);
+    }
+
+    byte[] pngBytes = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x11, 0x22, 0x33];
+    byte[] dumpBytes = System.Text.Encoding.UTF8.GetBytes("""{"region":[1,1,2,2,1],"icon_size":32,"appearances":[],"icons":[],"cells":[]}""");
+    var seenCalls = new List<(string Op, JsonObject? Fields, byte[]? Payload)>();
+
+    var delClient = new MeshControlClient(new PayloadFakeMeshClient((op, fields, payload) => {
+        seenCalls.Add((op, fields == null ? null : (JsonObject)fields.DeepClone(), payload));
+        if (op == "bsm.delegate") {
+            var targetOp = fields?["target_op"]?.GetValue<string>();
+            var firstFeature = fields?["required_features"] is JsonArray fa && fa.Count > 0 ? fa[0]?.GetValue<string>() : null;
+            if (targetOp == "ai.translate") {
+                return firstFeature == "ai_router"
+                    ? new MeshReply(true, null, new JsonObject { ["ok"] = true, ["text"] = "hola mundo", ["peer_id"] = "peer-ai", ["provenance"] = "simulated" }, [])
+                    : new MeshReply(false, "no capable peer", new JsonObject { ["ok"] = false, ["no_capable_peer"] = true }, []);
+            }
+            if (targetOp == "edge.translate") {
+                return new MeshReply(true, null, new JsonObject { ["ok"] = true, ["text"] = "bonjour", ["peer_id"] = "peer-edge" }, []);
+            }
+            if (targetOp == "render.view") {
+                return new MeshReply(true, null, new JsonObject { ["ok"] = true, ["peer_id"] = "peer-render", ["provenance"] = "measured" }, pngBytes);
+            }
+            return new MeshReply(false, "no capable peer", new JsonObject { ["ok"] = false, ["no_capable_peer"] = true }, []);
+        }
+        if (op == "bsm.build.delegate") {
+            return new MeshReply(true, null, new JsonObject {
+                ["ok"] = true, ["job_id"] = "bld-0123456789abcdef",
+                ["project"] = fields?["project"]?.GetValue<string>(),
+                ["target"] = fields?["target"]?.GetValue<string>(),
+                ["status"] = "completed", ["artifacts_scope"] = "builds", ["provenance"] = "simulated",
+            }, []);
+        }
+        return new MeshReply(false, "unexpected op", new JsonObject(), []);
+    }));
+
+    var directOp = await delClient.DelegateOp("ai.translate", new JsonObject { ["text"] = "hello" }, ["ai_router"], "peer-ai", TimeSpan.FromSeconds(5));
+    DCheck(directOp.Ok && directOp.Value is { Op: "ai.translate", PeerId: "peer-ai", NoCapablePeer: false, Provenance: "simulated" }
+        && seenCalls[^1].Op == "bsm.delegate" && seenCalls[^1].Fields?["target_op"]?.GetValue<string>() == "ai.translate",
+        "DelegateOp happy path over bsm.delegate");
+
+    var translated = await delClient.TranslateViaMesh("hello world", "en", "es");
+    DCheck(translated.Ok && translated.Value == "hola mundo", "TranslateViaMesh prefers ai.translate");
+
+    // Fallback from ai.translate (no capable peer) to edge.translate.
+    var fallbackTranslate = new MeshControlClient(new PayloadFakeMeshClient((op, fields, _) => {
+        var targetOp = fields?["target_op"]?.GetValue<string>();
+        return targetOp == "edge.translate"
+            ? new MeshReply(true, null, new JsonObject { ["ok"] = true, ["text"] = "fallback-ok" }, [])
+            : new MeshReply(false, "no capable peer", new JsonObject { ["ok"] = false, ["no_capable_peer"] = true }, []);
+    }));
+    var fbRes = await fallbackTranslate.TranslateViaMesh("hello", "auto", "fr");
+    DCheck(fbRes.Ok && fbRes.Value == "fallback-ok", "TranslateViaMesh falls back from ai.translate to edge.translate");
+
+    // RenderViewViaMesh sends dump bytes and checks PNG magic signature.
+    var rendered = await delClient.RenderViewViaMesh(dumpBytes);
+    DCheck(rendered.Ok && rendered.Value!.SequenceEqual(pngBytes)
+        && seenCalls[^1].Payload != null && seenCalls[^1].Payload!.SequenceEqual(dumpBytes)
+        && seenCalls[^1].Fields?["required_features"]?.AsArray().Select(n => n?.GetValue<string>()).SequenceEqual(["node22_devtools"]) == true,
+        "RenderViewViaMesh sends dump payload, requires node22_devtools, and verifies PNG signature");
+
+    var badPngClient = new MeshControlClient(new PayloadFakeMeshClient((_, _, _) =>
+        new MeshReply(true, null, new JsonObject { ["ok"] = true }, System.Text.Encoding.ASCII.GetBytes("NOT-A-PNG-IMAGE"))));
+    var badPngRes = await badPngClient.RenderViewViaMesh(dumpBytes);
+    DCheck(!badPngRes.Ok && (badPngRes.Error?.Contains("PNG", StringComparison.OrdinalIgnoreCase) ?? false),
+        "RenderViewViaMesh rejects non-PNG bytes");
+
+    var buildRes = await delClient.DelegateBuild("civ13", "release-win", "peer-build");
+    DCheck(buildRes.Ok && buildRes.Value is { JobId: "bld-0123456789abcdef", Project: "civ13", Target: "release-win", Status: "completed", ArtifactsScope: "builds", Provenance: "simulated" },
+        "DelegateBuild happy path");
+
+    var badScopeBuild = new MeshControlClient(new PayloadFakeMeshClient((_, _, _) =>
+        new MeshReply(true, null, new JsonObject { ["ok"] = true, ["job_id"] = "bld-1", ["status"] = "queued", ["artifacts_scope"] = "records" }, [])));
+    DCheck(!(await badScopeBuild.DelegateBuild("civ13", "nightly")).Ok, "DelegateBuild rejects unexpected artifacts_scope");
+
+    // Input validation / fail-closed checks.
+    await DThrowsAsync<ArgumentException>(() => delClient.DelegateOp("shell.exec", new JsonObject()), "DelegateOp rejects non-allowlisted op");
+    await DThrowsAsync<ArgumentException>(() => delClient.DelegateOp("ai.translate", new JsonObject { ["command"] = "whoami" }), "DelegateOp rejects forbidden arg key");
+    await DThrowsAsync<ArgumentException>(() => delClient.DelegateOp("ai.translate", new JsonObject(), ["../bad"]), "DelegateOp rejects traversal feature");
+    await DThrowsAsync<ArgumentException>(() => delClient.DelegateOp("ai.translate", new JsonObject(), peerId: "../bad"), "DelegateOp rejects bad peer id");
+    await DThrowsAsync<ArgumentException>(() => delClient.TranslateViaMesh("", "en", "es"), "TranslateViaMesh rejects empty text");
+    await DThrowsAsync<ArgumentException>(() => delClient.TranslateViaMesh(new string('x', MeshControlClient.MaxTranslateTextChars + 1), "en", "es"), "TranslateViaMesh rejects oversized text");
+    await DThrowsAsync<ArgumentException>(() => delClient.TranslateViaMesh("hi", "en;rm", "es"), "TranslateViaMesh rejects invalid source lang");
+    await DThrowsAsync<ArgumentException>(() => delClient.TranslateViaMesh("hi", "en", "../es"), "TranslateViaMesh rejects invalid target lang");
+    await DThrowsAsync<ArgumentException>(() => delClient.RenderViewViaMesh([]), "RenderViewViaMesh rejects empty dump");
+    await DThrowsAsync<ArgumentException>(() => delClient.RenderViewViaMesh(new byte[MeshControlClient.MaxRenderDumpBytes + 1]), "RenderViewViaMesh rejects oversized dump");
+    await DThrowsAsync<ArgumentException>(() => delClient.DelegateBuild("../civ13", "main"), "DelegateBuild rejects traversal project");
+    await DThrowsAsync<ArgumentException>(() => delClient.DelegateBuild("civ13", "bad target"), "DelegateBuild rejects invalid target");
+    await DThrowsAsync<ArgumentException>(() => delClient.DelegateBuild("civ13", "main", "../peer"), "DelegateBuild rejects invalid peer id");
+    Console.WriteLine($"Mesh delegation client tests passed ({delAssertions} assertions).");
+}
+
 // ---- Optional live E2E against a running bsm-mesh node ----
 var e2eState = Environment.GetEnvironmentVariable("MESH_E2E_STATE");
 if (!string.IsNullOrWhiteSpace(e2eState)) {
@@ -1185,6 +1283,11 @@ sealed class FakeHostRunner(Func<string, IReadOnlyList<string>, TimeSpan, Civ13.
 sealed class FakeMeshClient(Func<string, JsonObject?, MeshReply> handler) : IMeshClient {
     public Task<MeshReply> Request(string op, JsonObject? fields = null, byte[]? payload = null, CancellationToken ct = default) =>
         Task.FromResult(handler(op, fields));
+}
+
+sealed class PayloadFakeMeshClient(Func<string, JsonObject?, byte[]?, MeshReply> handler) : IMeshClient {
+    public Task<MeshReply> Request(string op, JsonObject? fields = null, byte[]? payload = null, CancellationToken ct = default) =>
+        Task.FromResult(handler(op, fields, payload));
 }
 
 sealed class HangingMeshClient : IMeshClient {

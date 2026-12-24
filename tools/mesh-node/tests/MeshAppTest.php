@@ -6,6 +6,7 @@ namespace Valzargaming\BsmMesh\Tests;
 
 use PHPUnit\Framework\TestCase;
 use React\EventLoop\Loop;
+use React\Promise\PromiseInterface;
 use React\Socket\ConnectionInterface;
 use React\Socket\Connector;
 use React\Socket\SocketServer;
@@ -14,6 +15,7 @@ use Valgorithms\Rigmesh\Hardware\Backend\PhpCpuBackend;
 use Valgorithms\Rigmesh\Hardware\HardwareRegistry;
 use Valgorithms\Rigmesh\Node;
 use Valgorithms\Rigmesh\PersistentNodeState;
+use Valgorithms\Rigmesh\Protocol\Dto\NodeCapabilityProfile;
 use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
 use Valgorithms\Rigmesh\Protocol\Framing\Frame;
 use Valgorithms\Rigmesh\Protocol\Framing\FrameCodec;
@@ -21,7 +23,11 @@ use Valgorithms\Rigmesh\Security\DeviceIdentity;
 use Valgorithms\Rigmesh\Security\SharePolicy;
 use Valgorithms\Rigmesh\Security\TrustStore;
 use Valgorithms\Rigmesh\Service\IpcService;
+use Valgorithms\Rigmesh\Transport\LinkInfo;
+use Valgorithms\Rigmesh\Transport\TransportInterface;
 use Valzargaming\BsmMesh\MeshApp;
+
+use function React\Promise\resolve;
 
 final class MeshAppTest extends TestCase
 {
@@ -931,6 +937,286 @@ final class MeshAppTest extends TestCase
         $handlerNode->stop();
     }
 
+    public function testBuildDelegateAllowlistScopeRefusalAndHandler(): void
+    {
+        $loop = Loop::get();
+        $stateA = $this->tempDir();
+        $stateB = $this->tempDir();
+        $pStateA = new PersistentNodeState($stateA);
+        $pStateB = new PersistentNodeState($stateB);
+        $idA = $pStateA->loadOrCreateIdentity();
+        $idB = $pStateB->loadOrCreateIdentity();
+
+        $trustA = new TrustStore();
+        $trustA->trust($idB->publicKey, 'node-b', [CapabilityScope::Observe, CapabilityScope::Control]);
+        $trustB = new TrustStore();
+        $trustB->trust($idA->publicKey, 'node-a', [CapabilityScope::Observe, CapabilityScope::Lifecycle]);
+
+        $policy = new SharePolicy(
+            networkEnabled: true,
+            enabledScopes: [CapabilityScope::Observe, CapabilityScope::Lifecycle, CapabilityScope::Control],
+        );
+
+        $nodeA = new Node(new EnvDoctor([]), new HardwareRegistry([new PhpCpuBackend()]), loop: $loop, identity: $idA, trustStore: $trustA, policy: $policy);
+        $nodeB = new Node(new EnvDoctor([]), new HardwareRegistry([new PhpCpuBackend()]), loop: $loop, identity: $idB, trustStore: $trustB, policy: $policy);
+
+        $seenBuild = null;
+        MeshApp::register($nodeA, $pStateA, hostId: 'box1');
+        $appB = MeshApp::register(
+            $nodeB,
+            $pStateB,
+            hostId: 'box2',
+            buildDelegateHandler: static function (array $params) use (&$seenBuild): array {
+                $seenBuild = $params;
+
+                return [
+                    'ok' => true,
+                    'status' => 'completed',
+                    'provenance' => 'simulated',
+                ];
+            },
+        );
+
+        $netB = $nodeB->startNetworkListener(static fn (Frame $f): Frame => new Frame(['error' => 'unsupported']), '127.0.0.1:0');
+        $pStateA->savePeerEndpoint($idB->peerId, substr($netB, 6));
+
+        $infoA = (new IpcService($nodeA, $stateA))->start();
+        $tokA = trim((string) file_get_contents($stateA . DIRECTORY_SEPARATOR . 'ipc-token'));
+
+        // Reject bad project, target, artifacts_scope, and arbitrary command/flag/path fields.
+        foreach ([
+            ['project' => '../civ13', 'target' => 'release'],
+            ['project' => 'civ13;rm', 'target' => 'release'],
+            ['project' => str_repeat('p', 65), 'target' => 'release'],
+            ['project' => 'civ13', 'target' => 'dir/sub'],
+            ['project' => 'civ13', 'target' => 'release', 'artifacts_scope' => 'records'],
+            ['project' => 'civ13', 'target' => 'release', 'command' => 'dm.exe'],
+            ['project' => 'civ13', 'target' => 'release', 'flags' => ['-v']],
+            ['project' => 'civ13', 'target' => 'release', 'path' => '/tmp/evil'],
+            ['project' => 'civ13', 'target' => 'release', 'args' => ['--force']],
+            ['project' => 'civ13', 'target' => 'release', 'shell' => 'sh'],
+            ['project' => 'civ13', 'target' => 'release', 'env' => ['A' => 'B']],
+        ] as $bad) {
+            $res = $this->request((int) $infoA['port'], ['op' => 'bsm.build.delegate', 'token' => $tokA, ...$bad]);
+            self::assertArrayHasKey('error', $res->header, 'expected refusal for ' . json_encode($bad));
+        }
+
+        // Local queue flow when no build handler is configured.
+        $queued = $this->request((int) $infoA['port'], [
+            'op' => 'bsm.build.delegate',
+            'token' => $tokA,
+            'project' => 'civ13',
+            'target' => 'main-win',
+        ]);
+        self::assertTrue($queued->header['ok'] ?? false);
+        self::assertStringStartsWith('bld-', (string) $queued->header['job_id']);
+        self::assertSame('civ13', $queued->header['project']);
+        self::assertSame('main-win', $queued->header['target']);
+        self::assertSame('queued', $queued->header['status']);
+        self::assertSame('builds', $queued->header['artifacts_scope']);
+        self::assertSame('untested', $queued->header['provenance']);
+
+        // Remote bsm.build.delegate refused when peer lacks control scope.
+        $denied = $this->request((int) $infoA['port'], [
+            'op' => 'bsm.build.delegate',
+            'token' => $tokA,
+            'peer' => $idB->peerId,
+            'project' => 'civ13',
+            'target' => 'main-win',
+        ]);
+        self::assertArrayHasKey('error', $denied->header);
+
+        // Grant control scope and verify R3 encrypted delegation invokes node B handler.
+        $trustB->trust($idA->publicKey, 'node-a', [CapabilityScope::Observe, CapabilityScope::Control]);
+        $completed = $this->request((int) $infoA['port'], [
+            'op' => 'bsm.build.delegate',
+            'token' => $tokA,
+            'peer' => $idB->peerId,
+            'project' => 'civ13',
+            'target' => 'main-win',
+            'artifacts_scope' => 'builds',
+        ]);
+        self::assertTrue($completed->header['ok'] ?? false);
+        self::assertSame('completed', $completed->header['status']);
+        self::assertSame('builds', $completed->header['artifacts_scope']);
+        self::assertSame('simulated', $completed->header['provenance']);
+        self::assertSame('civ13', $seenBuild['project'] ?? null);
+        self::assertSame('main-win', $seenBuild['target'] ?? null);
+        self::assertSame($idA->peerId, $seenBuild['source_peer_id'] ?? null);
+
+        // Revoked peer refused directly on network handler.
+        $trustB->revoke($idA->peerId);
+        $revoked = $appB->buildDelegateNetwork(new Frame([
+            'op' => 'bsm.build.delegate',
+            'project' => 'civ13',
+            'target' => 'main-win',
+        ]), $idA->peerId);
+        self::assertArrayHasKey('error', $revoked->header);
+
+        $nodeA->stop();
+        $nodeB->stop();
+    }
+
+    public function testSidecarDelegateAllowlistCapablePeerAndFallback(): void
+    {
+        $loop = Loop::get();
+        $stateA = $this->tempDir();
+        $stateB = $this->tempDir();
+        $pStateA = new PersistentNodeState($stateA);
+        $pStateB = new PersistentNodeState($stateB);
+        $pStateB->saveVerifiedFeatures(['node22_devtools', 'ai_router']);
+        $idA = $pStateA->loadOrCreateIdentity();
+        $idB = $pStateB->loadOrCreateIdentity();
+
+        $trustA = new TrustStore();
+        $trustA->trust($idB->publicKey, 'node-b', [CapabilityScope::Observe, CapabilityScope::Control]);
+        $trustB = new TrustStore();
+        $trustB->trust($idA->publicKey, 'node-a', [CapabilityScope::Observe, CapabilityScope::Control]);
+
+        $policy = new SharePolicy(
+            networkEnabled: true,
+            enabledScopes: [CapabilityScope::Observe, CapabilityScope::Lifecycle, CapabilityScope::Control],
+        );
+
+        $nodeA = new Node(new EnvDoctor([]), new HardwareRegistry([new PhpCpuBackend()]), loop: $loop, identity: $idA, trustStore: $trustA, policy: $policy);
+        $nodeB = new Node(new EnvDoctor([]), new HardwareRegistry([new PhpCpuBackend()]), loop: $loop, identity: $idB, trustStore: $trustB, policy: $policy);
+
+        $png = "\x89PNG\x0d\x0a\x1a\x0a\x01\x02\x03";
+        MeshApp::register($nodeA, $pStateA, hostId: 'box1');
+        $appB = MeshApp::register(
+            $nodeB,
+            $pStateB,
+            hostId: 'box2',
+            sidecarDelegateHandler: static function (string $targetOp, array $args, string $payload) use ($png): Frame|array {
+                if ($targetOp === 'render.view') {
+                    return new Frame(['ok' => true, 'bytes_in' => strlen($payload), 'provenance' => 'simulated'], $png);
+                }
+
+                return ['ok' => true, 'text' => 'translated:' . (string) ($args['text'] ?? ''), 'provenance' => 'simulated'];
+            },
+        );
+
+        $netB = $nodeB->startNetworkListener(static fn (Frame $f): Frame => new Frame(['error' => 'unsupported']), '127.0.0.1:0');
+        $pStateA->savePeerEndpoint($idB->peerId, substr($netB, 6));
+
+        $infoA = (new IpcService($nodeA, $stateA))->start();
+        $tokA = trim((string) file_get_contents($stateA . DIRECTORY_SEPARATOR . 'ipc-token'));
+
+        // Disallowed ops, forbidden arg keys, and invalid required_features are rejected.
+        foreach ([
+            ['target_op' => 'shell.exec'],
+            ['target_op' => 'bsm.invoke'],
+            ['target_op' => ''],
+            ['target_op' => 'ai.translate', 'args' => ['command' => 'whoami']],
+            ['target_op' => 'ai.translate', 'args' => ['path' => '/etc/passwd']],
+            ['target_op' => 'render.view', 'required_features' => ['../bad']],
+            ['target_op' => 'render.view', 'required_features' => ['bad feature']],
+            ['target_op' => 'render.view', 'required_features' => array_map(static fn (int $i): string => 'f' . $i, range(0, 16))],
+        ] as $bad) {
+            $res = $this->request((int) $infoA['port'], ['op' => 'bsm.delegate', 'token' => $tokA, ...$bad]);
+            self::assertArrayHasKey('error', $res->header, 'expected refusal for ' . json_encode($bad));
+        }
+
+        // No local handler and no peer advertising node22_devtools fails fast with no_capable_peer.
+        $noPeer = $this->request((int) $infoA['port'], [
+            'op' => 'bsm.delegate',
+            'token' => $tokA,
+            'target_op' => 'render.view',
+            'required_features' => ['node22_devtools'],
+        ]);
+        self::assertFalse($noPeer->header['ok'] ?? true);
+        self::assertTrue($noPeer->header['no_capable_peer'] ?? false);
+
+        // Register nodeB in nodeA's peerDirectory with node22_devtools and ai_router.
+        $dummyTransport = new class implements TransportInterface {
+            public function name(): string
+            {
+                return 'stub';
+            }
+
+            public function linkInfo(): LinkInfo
+            {
+                return new LinkInfo(kind: 'tcp');
+            }
+
+            public function sendFrame(Frame $frame): PromiseInterface
+            {
+                return resolve(new Frame(['error' => 'unused']));
+            }
+
+            public function close(): void
+            {
+            }
+        };
+        $nodeA->peerDirectory->registerPeer(
+            new NodeCapabilityProfile(
+                peerId: $idB->peerId,
+                label: 'box2',
+                features: ['node22_devtools', 'ai_router'],
+                offeredScopes: [CapabilityScope::Control],
+                healthy: true,
+            ),
+            $dummyTransport,
+        );
+
+        // Auto-select capable peer for render.view with binary payload round-trip.
+        $dump = '{"region":[1,1,1,1,1],"icon_size":32,"appearances":[],"icons":[],"cells":[]}';
+        $rendered = $this->request((int) $infoA['port'], [
+            'op' => 'bsm.delegate',
+            'token' => $tokA,
+            'target_op' => 'render.view',
+            'args' => ['format' => 'png'],
+            'required_features' => ['node22_devtools'],
+        ], $dump);
+        self::assertTrue($rendered->header['ok'] ?? false);
+        self::assertSame(strlen($dump), $rendered->header['bytes_in']);
+        self::assertSame($png, $rendered->payload);
+
+        // Auto-select capable peer for ai.translate.
+        $translated = $this->request((int) $infoA['port'], [
+            'op' => 'bsm.delegate',
+            'token' => $tokA,
+            'target_op' => 'ai.translate',
+            'args' => ['text' => 'hello', 'source_lang' => 'en', 'target_lang' => 'es'],
+            'required_features' => ['ai_router'],
+        ]);
+        self::assertTrue($translated->header['ok'] ?? false);
+        self::assertSame('translated:hello', $translated->header['text']);
+
+        // Missing edge_translator capability still fails fast with no_capable_peer.
+        $noEdge = $this->request((int) $infoA['port'], [
+            'op' => 'bsm.delegate',
+            'token' => $tokA,
+            'target_op' => 'edge.translate',
+            'required_features' => ['edge_translator'],
+        ]);
+        self::assertFalse($noEdge->header['ok'] ?? true);
+        self::assertTrue($noEdge->header['no_capable_peer'] ?? false);
+
+        // Without control scope, R3 bsm.delegate is refused.
+        $trustB->trust($idA->publicKey, 'node-a', [CapabilityScope::Observe, CapabilityScope::Lifecycle]);
+        $scopeDenied = $this->request((int) $infoA['port'], [
+            'op' => 'bsm.delegate',
+            'token' => $tokA,
+            'target_op' => 'ai.translate',
+            'required_features' => ['ai_router'],
+        ]);
+        self::assertArrayHasKey('error', $scopeDenied->header);
+
+        // Direct call on nodeB with missing local feature signals no_capable_peer.
+        $trustB->trust($idA->publicKey, 'node-a', [CapabilityScope::Control]);
+        $missingFeature = $appB->delegateNetwork(new Frame([
+            'op' => 'bsm.delegate',
+            'target_op' => 'edge.translate',
+            'required_features' => ['edge_translator'],
+        ]), $idA->peerId);
+        self::assertFalse($missingFeature->header['ok'] ?? true);
+        self::assertTrue($missingFeature->header['no_capable_peer'] ?? false);
+
+        $nodeA->stop();
+        $nodeB->stop();
+    }
+
     private function tempDir(): string
     {
         $dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'bsm-mesh-test-' . bin2hex(random_bytes(6));
@@ -942,13 +1228,13 @@ final class MeshAppTest extends TestCase
     /**
      * @param array<string, mixed> $header
      */
-    private function request(int $port, array $header): Frame
+    private function request(int $port, array $header, string $payload = ''): Frame
     {
         $loop = Loop::get();
         $codec = new FrameCodec();
         $reply = null;
         $client = new Connector(['dns' => false], $loop);
-        $client->connect('127.0.0.1:' . $port)->then(static function ($conn) use ($codec, $header, &$reply, $loop): void {
+        $client->connect('127.0.0.1:' . $port)->then(static function ($conn) use ($codec, $header, $payload, &$reply, $loop): void {
             $buffer = '';
             $conn->on('data', static function (string $chunk) use (&$buffer, $codec, &$reply, $loop): void {
                 $buffer .= $chunk;
@@ -958,7 +1244,7 @@ final class MeshAppTest extends TestCase
                     $loop->stop();
                 }
             });
-            $conn->write($codec->encode(new Frame($header)));
+            $conn->write($codec->encode(new Frame($header, $payload)));
         });
         $timer = $loop->addTimer(5.0, static fn () => $loop->stop());
         $loop->run();

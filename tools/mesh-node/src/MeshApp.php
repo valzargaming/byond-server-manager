@@ -40,15 +40,22 @@ final class MeshApp
     private const array PANEL_ACTION_FORBIDDEN_KEYS = ['args', 'script', 'command', 'cmd', 'flags', 'argv', 'shell'];
     private const array ALLOWED_STORAGE_SCOPES = ['records', 'front_door', 'savestream', 'builds'];
     private const array ALLOWED_STORAGE_DIRECTIONS = ['plan', 'push', 'pull'];
+    private const array ALLOWED_DELEGATED_OPS = ['ai.translate', 'edge.translate', 'render.view', 'audio.tts_synthesize'];
+    private const array DELEGATED_FORBIDDEN_KEYS = ['command', 'cmd', 'shell', 'argv', 'script', 'flags', 'path', 'cwd', 'env'];
+    private const array BUILD_FORBIDDEN_KEYS = ['args', 'script', 'command', 'cmd', 'flags', 'argv', 'shell', 'path', 'cwd', 'env'];
     private const string DEFAULT_SAVESTREAM_MARKER = 'save_complete.txt';
     private const int STORAGE_CHUNK_SIZE = 65536;
     private const int MAX_QUEUED_ACTIONS = 1024;
+    private const int MAX_QUEUED_BUILDS = 256;
+    private const int MAX_DELEGATED_FEATURES = 16;
     private const array FORBIDDEN_FLAGS = [
         '--config', '--store', '--peer-store', '--peer-url', '--peer-token-file',
         '--root', '--force', '--skip-countdown', '--unsaved',
     ];
     private const string PEER_ID_PATTERN = '/^[A-Za-z0-9._-]{1,64}$/D';
     private const string REGION_ID_PATTERN = '/^[A-Za-z0-9._-]{1,64}$/D';
+    private const string BUILD_ID_PATTERN = '/^[A-Za-z0-9._-]{1,64}$/D';
+    private const string FEATURE_PATTERN = '/^[A-Za-z0-9._-]{1,64}$/D';
     private const string MARKER_NAME_PATTERN = '/^[A-Za-z0-9._-]{1,128}$/D';
     private const string REQUEST_ID_PATTERN = '/^[A-Za-z0-9._-]{1,128}$/D';
     private const int MAX_ARGS = 16;
@@ -59,6 +66,8 @@ final class MeshApp
     private readonly ?Closure $panelSnapshotProvider;
     private readonly ?Closure $storageSyncHandler;
     private readonly ?string $storageRoot;
+    private readonly ?Closure $buildDelegateHandler;
+    private readonly ?Closure $sidecarDelegateHandler;
 
     /** @var array<string, array{token: PairingToken, scopes: list<CapabilityScope>, expires_unix: int}> */
     private array $pendingOffers = [];
@@ -71,6 +80,8 @@ final class MeshApp
 
     /** @var list<array<string, mixed>> */
     private array $queue = [];
+    /** @var list<array<string, mixed>> */
+    private array $buildQueue = [];
     /** @var list<array{deferred: Deferred<Frame>, timer: TimerInterface}> */
     private array $waiters = [];
     /** @var array<string, array{deferred: Deferred<Frame>, timer: TimerInterface, is_status?: bool}> */
@@ -98,6 +109,8 @@ final class MeshApp
     /**
      * @param (callable(): array<string, mixed>)|null $panelSnapshotProvider
      * @param (callable(array<string, mixed>): array<string, mixed>)|null $storageSyncHandler
+     * @param (callable(array<string, mixed>): array<string, mixed>)|null $buildDelegateHandler
+     * @param (callable(string, array<string, mixed>, string): (Frame|array<string, mixed>))|null $sidecarDelegateHandler
      */
     public function __construct(
         private readonly Node $node,
@@ -107,6 +120,8 @@ final class MeshApp
         ?callable $panelSnapshotProvider = null,
         ?callable $storageSyncHandler = null,
         ?string $storageRoot = null,
+        ?callable $buildDelegateHandler = null,
+        ?callable $sidecarDelegateHandler = null,
     ) {
         $this->state = $state;
         $this->tunnels = $tunnels ?? new TunnelClient($node->identity, $node->trustStore, $node->loop);
@@ -120,6 +135,8 @@ final class MeshApp
         $rawStorageRoot = $storageRoot ?? getenv('CIV13_STORAGE_ROOT');
         $trimmedStorageRoot = is_string($rawStorageRoot) ? trim($rawStorageRoot) : '';
         $this->storageRoot = $trimmedStorageRoot !== '' ? $trimmedStorageRoot : null;
+        $this->buildDelegateHandler = $buildDelegateHandler !== null ? $buildDelegateHandler(...) : null;
+        $this->sidecarDelegateHandler = $sidecarDelegateHandler !== null ? $sidecarDelegateHandler(...) : null;
         if ($this->state !== null) {
             $this->endpoints = $this->state->loadPeerEndpoints();
         }
@@ -128,6 +145,8 @@ final class MeshApp
     /**
      * @param (callable(): array<string, mixed>)|null $panelSnapshotProvider
      * @param (callable(array<string, mixed>): array<string, mixed>)|null $storageSyncHandler
+     * @param (callable(array<string, mixed>): array<string, mixed>)|null $buildDelegateHandler
+     * @param (callable(string, array<string, mixed>, string): (Frame|array<string, mixed>))|null $sidecarDelegateHandler
      */
     public static function register(
         Node $node,
@@ -137,14 +156,28 @@ final class MeshApp
         ?callable $panelSnapshotProvider = null,
         ?callable $storageSyncHandler = null,
         ?string $storageRoot = null,
+        ?callable $buildDelegateHandler = null,
+        ?callable $sidecarDelegateHandler = null,
     ): self {
-        $app = new self($node, $state, $tunnels, $hostId, $panelSnapshotProvider, $storageSyncHandler, $storageRoot);
+        $app = new self(
+            $node,
+            $state,
+            $tunnels,
+            $hostId,
+            $panelSnapshotProvider,
+            $storageSyncHandler,
+            $storageRoot,
+            $buildDelegateHandler,
+            $sidecarDelegateHandler,
+        );
         $node->registerIpcOp('bsm.hello', $app->hello(...));
         $node->registerIpcOp('bsm.peers', $app->peers(...));
         $node->registerIpcOp('bsm.metrics', $app->metricsIpc(...));
         $node->registerIpcOp('bsm.panel.snapshot', $app->panelSnapshotIpc(...));
         $node->registerIpcOp('bsm.panel.action', $app->panelActionIpc(...));
         $node->registerIpcOp('bsm.storage.sync', $app->storageSyncIpc(...));
+        $node->registerIpcOp('bsm.build.delegate', $app->buildDelegateIpc(...));
+        $node->registerIpcOp('bsm.delegate', $app->delegateIpc(...));
         $node->registerIpcOp('bsm.pair.begin', $app->pairBegin(...));
         $node->registerIpcOp('bsm.pair.accept', $app->pairAccept(...));
         $node->registerIpcOp('bsm.revoke', $app->revoke(...));
@@ -158,6 +191,8 @@ final class MeshApp
         $node->registerNetworkOp('bsm.panel.snapshot', CapabilityScope::Observe, $app->panelSnapshotNetwork(...));
         $node->registerNetworkOp('bsm.panel.action', CapabilityScope::Lifecycle, $app->panelActionNetwork(...));
         $node->registerNetworkOp('bsm.storage.sync', CapabilityScope::Control, $app->storageSyncNetwork(...));
+        $node->registerNetworkOp('bsm.build.delegate', CapabilityScope::Control, $app->buildDelegateNetwork(...));
+        $node->registerNetworkOp('bsm.delegate', CapabilityScope::Control, $app->delegateNetwork(...));
         $node->registerNetworkOp('bsm.invoke', self::resolveInvokeScope(...), $app->invokeNetwork(...));
         $node->onStop($app->shutdown(...));
 
@@ -1197,6 +1232,506 @@ final class MeshApp
         }
     }
 
+    /**
+     * Allowlisted remote DM build delegation (`bsm.build.delegate`).
+     * Validates `project`, `target`, optional `peer`, and `artifacts_scope` (`builds` only).
+     * Rejects arbitrary commands, flags, args, paths, or env overrides.
+     *
+     * @return PromiseInterface<Frame>
+     */
+    public function buildDelegateIpc(Frame $request): PromiseInterface
+    {
+        try {
+            $validated = self::validateBuildDelegate($request->header);
+        } catch (InvalidArgumentException $e) {
+            return resolve(new Frame(['error' => $e->getMessage()]));
+        }
+
+        $peerId = $request->header['peer'] ?? null;
+        if ($peerId !== null && $peerId !== '' && $peerId !== $this->node->identity->peerId) {
+            if (!is_string($peerId) || preg_match(self::PEER_ID_PATTERN, $peerId) !== 1 || str_contains($peerId, '..')) {
+                return resolve(new Frame(['error' => 'invalid peer id']));
+            }
+            $peer = $this->node->trustStore->get($peerId);
+            if ($peer === null || $peer->revoked || $peer->isExpired()) {
+                return resolve(new Frame(['error' => 'peer is not trusted or has been revoked']));
+            }
+            $endpoints = $this->currentEndpoints();
+            if (!isset($endpoints[$peerId])) {
+                return resolve(new Frame(['error' => 'no endpoint configured for peer ' . $peerId]));
+            }
+            $timeoutMs = is_int($request->header['timeout_ms'] ?? null)
+                ? max(1000, min(300_000, $request->header['timeout_ms']))
+                : 30_000;
+
+            $client = new TcpTransportClient(
+                'tcp://' . $endpoints[$peerId],
+                $this->node->identity,
+                $this->node->trustStore,
+                $timeoutMs / 1000.0,
+                $this->node->loop,
+            );
+
+            return $client->sendFrame(new Frame([
+                'op' => 'bsm.build.delegate',
+                'project' => $validated['project'],
+                'target' => $validated['target'],
+                'artifacts_scope' => 'builds',
+                'timeout_ms' => $timeoutMs,
+            ]))->then(
+                function (Frame $reply) use ($peerId): Frame {
+                    $this->lastSeen[$peerId] = time();
+
+                    return $reply;
+                },
+                static fn (Throwable $e): Frame => new Frame([
+                    'ok' => false,
+                    'timed_out' => str_contains(strtolower($e->getMessage()), 'timed out'),
+                    'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+                ]),
+            );
+        }
+
+        return resolve(new Frame($this->executeBuildDelegate($validated, $this->node->identity->peerId)));
+    }
+
+    /**
+     * Inbound R3 network handler for `bsm.build.delegate` (scope: `control`).
+     */
+    public function buildDelegateNetwork(Frame $frame, string $remotePeerId): Frame
+    {
+        $peer = $this->node->trustStore->get($remotePeerId);
+        if ($peer === null || $peer->revoked || $peer->isExpired()) {
+            return new Frame(['error' => 'untrusted peer']);
+        }
+        if (!in_array(CapabilityScope::Control, $peer->grantedScopes, true)) {
+            return new Frame(['error' => 'missing control scope']);
+        }
+        $this->lastSeen[$remotePeerId] = time();
+
+        try {
+            $validated = self::validateBuildDelegate($frame->header);
+        } catch (InvalidArgumentException $e) {
+            return new Frame(['error' => $e->getMessage()]);
+        }
+
+        return new Frame($this->executeBuildDelegate($validated, $remotePeerId));
+    }
+
+    /**
+     * @param array<string, mixed> $header
+     * @return array{project: string, target: string, artifacts_scope: string}
+     */
+    private static function validateBuildDelegate(array $header): array
+    {
+        foreach (array_keys($header) as $key) {
+            if (is_string($key) && in_array(strtolower($key), self::BUILD_FORBIDDEN_KEYS, true)) {
+                throw new InvalidArgumentException('arbitrary commands, flags, or paths are not allowed in bsm.build.delegate');
+            }
+        }
+        $project = $header['project'] ?? null;
+        if (!is_string($project) || preg_match(self::BUILD_ID_PATTERN, $project) !== 1 || str_contains($project, '..')) {
+            throw new InvalidArgumentException('invalid project');
+        }
+        $target = $header['target'] ?? null;
+        if (!is_string($target) || preg_match(self::BUILD_ID_PATTERN, $target) !== 1 || str_contains($target, '..')) {
+            throw new InvalidArgumentException('invalid target');
+        }
+        $artifactsScope = $header['artifacts_scope'] ?? 'builds';
+        if ($artifactsScope !== 'builds') {
+            throw new InvalidArgumentException('artifacts_scope must be builds');
+        }
+
+        return [
+            'project' => $project,
+            'target' => $target,
+            'artifacts_scope' => 'builds',
+        ];
+    }
+
+    /**
+     * @param array{project: string, target: string, artifacts_scope: string} $validated
+     * @return array<string, mixed>
+     */
+    private function executeBuildDelegate(array $validated, string $sourcePeerId): array
+    {
+        $jobId = 'bld-' . bin2hex(random_bytes(8));
+        if ($this->buildDelegateHandler !== null) {
+            try {
+                $raw = ($this->buildDelegateHandler)([
+                    'job_id' => $jobId,
+                    'project' => $validated['project'],
+                    'target' => $validated['target'],
+                    'artifacts_scope' => 'builds',
+                    'source_peer_id' => $sourcePeerId,
+                ]);
+            } catch (Throwable $e) {
+                return [
+                    'ok' => false,
+                    'job_id' => $jobId,
+                    'project' => $validated['project'],
+                    'target' => $validated['target'],
+                    'status' => 'queued',
+                    'artifacts_scope' => 'builds',
+                    'provenance' => 'untested',
+                    'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+                ];
+            }
+            if (!is_array($raw)) {
+                return ['error' => 'invalid build delegate handler result'];
+            }
+            $returnedJobId = $raw['job_id'] ?? $jobId;
+            if (!is_string($returnedJobId) || preg_match(self::REQUEST_ID_PATTERN, $returnedJobId) !== 1) {
+                $returnedJobId = $jobId;
+            }
+            $status = $raw['status'] ?? (($raw['ok'] ?? false) ? 'completed' : 'queued');
+            if ($status !== 'queued' && $status !== 'completed') {
+                $status = ($raw['ok'] ?? false) ? 'completed' : 'queued';
+            }
+            $provenance = is_string($raw['provenance'] ?? null) && in_array($raw['provenance'], self::ALLOWED_PROVENANCES, true)
+                ? $raw['provenance']
+                : 'untested';
+            $result = [
+                'ok' => (bool) ($raw['ok'] ?? false),
+                'job_id' => $returnedJobId,
+                'project' => $validated['project'],
+                'target' => $validated['target'],
+                'status' => $status,
+                'artifacts_scope' => 'builds',
+                'provenance' => $provenance,
+            ];
+            if (is_string($raw['error'] ?? null) && $raw['error'] !== '') {
+                $result['error'] = PrivacySanitizer::sanitizeString($raw['error']);
+            }
+
+            return $result;
+        }
+
+        if (count($this->buildQueue) >= self::MAX_QUEUED_BUILDS) {
+            array_shift($this->buildQueue);
+        }
+        $this->buildQueue[] = [
+            'job_id' => $jobId,
+            'project' => $validated['project'],
+            'target' => $validated['target'],
+            'artifacts_scope' => 'builds',
+            'source_peer_id' => $sourcePeerId,
+            'queued_unix' => time(),
+        ];
+
+        return [
+            'ok' => true,
+            'job_id' => $jobId,
+            'project' => $validated['project'],
+            'target' => $validated['target'],
+            'status' => 'queued',
+            'artifacts_scope' => 'builds',
+            'provenance' => 'untested',
+        ];
+    }
+
+    /**
+     * Allowlisted sidecar delegation (`bsm.delegate`).
+     * Forwards `ai.translate`, `edge.translate`, `render.view`, or `audio.tts_synthesize` to a
+     * configured local handler or capable peer, failing fast with `no_capable_peer: true` when none exists.
+     *
+     * @return PromiseInterface<Frame>
+     */
+    public function delegateIpc(Frame $request): PromiseInterface
+    {
+        try {
+            $validated = self::validateDelegatedRequest($request->header);
+        } catch (InvalidArgumentException $e) {
+            return resolve(new Frame(['error' => $e->getMessage()]));
+        }
+
+        $targetOp = $validated['target_op'];
+        $args = $validated['args'];
+        $requiredFeatures = $validated['required_features'];
+        $timeoutMs = is_int($request->header['timeout_ms'] ?? null)
+            ? max(1000, min(300_000, $request->header['timeout_ms']))
+            : 15_000;
+
+        $explicitPeer = $request->header['peer'] ?? null;
+        if ($explicitPeer !== null && $explicitPeer !== '') {
+            if (!is_string($explicitPeer) || preg_match(self::PEER_ID_PATTERN, $explicitPeer) !== 1 || str_contains($explicitPeer, '..')) {
+                return resolve(new Frame(['error' => 'invalid peer id']));
+            }
+            if ($explicitPeer === $this->node->identity->peerId) {
+                if ($this->sidecarDelegateHandler === null || !$this->localSatisfiesFeatures($requiredFeatures)) {
+                    return resolve(new Frame([
+                        'ok' => false,
+                        'no_capable_peer' => true,
+                        'error' => 'no capable local handler available for ' . $targetOp,
+                    ]));
+                }
+
+                return resolve($this->invokeLocalSidecarDelegate($targetOp, $args, $request->payload));
+            }
+            $peer = $this->node->trustStore->get($explicitPeer);
+            if ($peer === null || $peer->revoked || $peer->isExpired()) {
+                return resolve(new Frame(['error' => 'peer is not trusted or has been revoked']));
+            }
+            $endpoints = $this->currentEndpoints();
+            if (!isset($endpoints[$explicitPeer])) {
+                return resolve(new Frame(['error' => 'no endpoint configured for peer ' . $explicitPeer]));
+            }
+
+            return $this->forwardDelegatedOp($explicitPeer, $endpoints[$explicitPeer], $targetOp, $args, $requiredFeatures, $timeoutMs, $request->payload);
+        }
+
+        if ($this->sidecarDelegateHandler !== null && $this->localSatisfiesFeatures($requiredFeatures)) {
+            return resolve($this->invokeLocalSidecarDelegate($targetOp, $args, $request->payload));
+        }
+
+        $capablePeer = $this->findCapablePeer($requiredFeatures);
+        if ($capablePeer === null) {
+            return resolve(new Frame([
+                'ok' => false,
+                'no_capable_peer' => true,
+                'error' => 'no capable peer available for ' . $targetOp,
+            ]));
+        }
+
+        $endpoints = $this->currentEndpoints();
+
+        return $this->forwardDelegatedOp($capablePeer, $endpoints[$capablePeer], $targetOp, $args, $requiredFeatures, $timeoutMs, $request->payload);
+    }
+
+    /**
+     * Inbound R3 network handler for `bsm.delegate` (scope: `control`).
+     * Never re-forwards to another peer.
+     */
+    public function delegateNetwork(Frame $frame, string $remotePeerId): Frame
+    {
+        $peer = $this->node->trustStore->get($remotePeerId);
+        if ($peer === null || $peer->revoked || $peer->isExpired()) {
+            return new Frame(['error' => 'untrusted peer']);
+        }
+        if (!in_array(CapabilityScope::Control, $peer->grantedScopes, true)) {
+            return new Frame(['error' => 'missing control scope']);
+        }
+        $this->lastSeen[$remotePeerId] = time();
+
+        try {
+            $validated = self::validateDelegatedRequest($frame->header);
+        } catch (InvalidArgumentException $e) {
+            return new Frame(['error' => $e->getMessage()]);
+        }
+
+        if ($this->sidecarDelegateHandler === null || !$this->localSatisfiesFeatures($validated['required_features'])) {
+            return new Frame([
+                'ok' => false,
+                'no_capable_peer' => true,
+                'error' => 'no capable local handler available for ' . $validated['target_op'],
+            ]);
+        }
+
+        return $this->invokeLocalSidecarDelegate($validated['target_op'], $validated['args'], $frame->payload);
+    }
+
+    /**
+     * @param array<string, mixed> $header
+     * @return array{target_op: string, args: array<string, mixed>, required_features: list<string>}
+     */
+    private static function validateDelegatedRequest(array $header): array
+    {
+        $targetOp = $header['target_op'] ?? $header['delegated_op'] ?? null;
+        if (!is_string($targetOp) || !in_array($targetOp, self::ALLOWED_DELEGATED_OPS, true)) {
+            throw new InvalidArgumentException('unsupported or forbidden delegated op');
+        }
+
+        $rawArgs = $header['args'] ?? [];
+        if (!is_array($rawArgs)) {
+            throw new InvalidArgumentException('args must be an object');
+        }
+        foreach (array_keys($rawArgs) as $key) {
+            if (is_string($key) && in_array(strtolower($key), self::DELEGATED_FORBIDDEN_KEYS, true)) {
+                throw new InvalidArgumentException('forbidden key in delegated args: ' . $key);
+            }
+        }
+
+        $requiredFeatures = [];
+        $rawFeatures = $header['required_features'] ?? [];
+        if (!is_array($rawFeatures)) {
+            throw new InvalidArgumentException('required_features must be an array');
+        }
+        if (count($rawFeatures) > self::MAX_DELEGATED_FEATURES) {
+            throw new InvalidArgumentException('too many required_features');
+        }
+        foreach ($rawFeatures as $feature) {
+            if (!is_string($feature) || preg_match(self::FEATURE_PATTERN, $feature) !== 1 || str_contains($feature, '..')) {
+                throw new InvalidArgumentException('invalid required_features entry');
+            }
+            if (!in_array($feature, $requiredFeatures, true)) {
+                $requiredFeatures[] = $feature;
+            }
+        }
+
+        return [
+            'target_op' => $targetOp,
+            'args' => $rawArgs,
+            'required_features' => $requiredFeatures,
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $args
+     */
+    private function invokeLocalSidecarDelegate(string $targetOp, array $args, string $payload): Frame
+    {
+        try {
+            $result = ($this->sidecarDelegateHandler)($targetOp, $args, $payload);
+        } catch (Throwable $e) {
+            return new Frame([
+                'ok' => false,
+                'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+            ]);
+        }
+        if ($result instanceof Frame) {
+            return $result;
+        }
+        if (!is_array($result)) {
+            return new Frame(['error' => 'invalid sidecar delegate handler result']);
+        }
+        $replyPayload = is_string($result['payload'] ?? null) ? $result['payload'] : '';
+        unset($result['payload']);
+
+        return new Frame($result, $replyPayload);
+    }
+
+    /**
+     * @param array<string, mixed> $args
+     * @param list<string> $requiredFeatures
+     * @return PromiseInterface<Frame>
+     */
+    private function forwardDelegatedOp(
+        string $peerId,
+        string $endpoint,
+        string $targetOp,
+        array $args,
+        array $requiredFeatures,
+        int $timeoutMs,
+        string $payload,
+    ): PromiseInterface {
+        $client = new TcpTransportClient(
+            'tcp://' . $endpoint,
+            $this->node->identity,
+            $this->node->trustStore,
+            $timeoutMs / 1000.0,
+            $this->node->loop,
+        );
+
+        return $client->sendFrame(new Frame([
+            'op' => 'bsm.delegate',
+            'target_op' => $targetOp,
+            'args' => $args,
+            'required_features' => $requiredFeatures,
+            'timeout_ms' => $timeoutMs,
+        ], $payload))->then(
+            function (Frame $reply) use ($peerId): Frame {
+                $this->lastSeen[$peerId] = time();
+
+                return $reply;
+            },
+            static fn (Throwable $e): Frame => new Frame([
+                'ok' => false,
+                'timed_out' => str_contains(strtolower($e->getMessage()), 'timed out'),
+                'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+            ]),
+        );
+    }
+
+    /**
+     * @param list<string> $requiredFeatures
+     */
+    private function localSatisfiesFeatures(array $requiredFeatures): bool
+    {
+        if ($requiredFeatures === []) {
+            return true;
+        }
+        $local = [];
+        foreach ($this->state?->loadVerifiedFeatures() ?? [] as $feature) {
+            if (is_string($feature)) {
+                $clean = strtolower(trim($feature));
+                if ($clean !== '') {
+                    $local[$clean] = true;
+                }
+            }
+        }
+        foreach ($requiredFeatures as $req) {
+            if (!isset($local[strtolower(trim($req))])) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * @param list<string> $requiredFeatures
+     */
+    private function findCapablePeer(array $requiredFeatures): ?string
+    {
+        $endpoints = $this->currentEndpoints();
+        $excluded = [];
+        foreach ($this->node->peerDirectory->excludedPeerIds() as $pid) {
+            $excluded[$pid] = true;
+        }
+        $normalizedRequired = array_map(static fn (string $f): string => strtolower(trim($f)), $requiredFeatures);
+
+        $candidates = [];
+        foreach ($this->node->peerDirectory->profiles() as $profile) {
+            $peerId = $profile->peerId;
+            if (isset($excluded[$peerId]) || !$profile->healthy || !isset($endpoints[$peerId])) {
+                continue;
+            }
+            $peer = $this->node->trustStore->get($peerId);
+            if ($peer === null || $peer->revoked || $peer->isExpired()) {
+                continue;
+            }
+            if (!in_array(CapabilityScope::Control, $peer->grantedScopes, true)) {
+                continue;
+            }
+            $peerFeatures = [];
+            foreach ($profile->allFeatures() as $feature) {
+                $peerFeatures[strtolower(trim($feature))] = true;
+            }
+            $matches = true;
+            foreach ($normalizedRequired as $req) {
+                if (!isset($peerFeatures[$req])) {
+                    $matches = false;
+                    break;
+                }
+            }
+            if ($matches) {
+                $candidates[] = $peerId;
+            }
+        }
+        if ($candidates !== []) {
+            sort($candidates, SORT_STRING);
+
+            return $candidates[0];
+        }
+        if ($normalizedRequired !== []) {
+            return null;
+        }
+
+        $fallback = [];
+        foreach ($this->node->trustStore->all() as $peer) {
+            if ($peer->revoked || $peer->isExpired() || !isset($endpoints[$peer->peerId])) {
+                continue;
+            }
+            if (!in_array(CapabilityScope::Control, $peer->grantedScopes, true)) {
+                continue;
+            }
+            $fallback[] = $peer->peerId;
+        }
+        sort($fallback, SORT_STRING);
+
+        return $fallback[0] ?? null;
+    }
+
     public function pairBegin(Frame $request): Frame
     {
         $scopes = self::parseScopes($request->header['scopes'] ?? null);
@@ -1707,6 +2242,7 @@ final class MeshApp
         $this->tunnels->closeAll();
         $this->tunnelSpecs = [];
         $this->queue = [];
+        $this->buildQueue = [];
         $this->queuedActions = [];
 
         $waiters = $this->waiters;

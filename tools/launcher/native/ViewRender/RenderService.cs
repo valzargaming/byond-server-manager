@@ -23,16 +23,19 @@ public sealed class RenderService : IDisposable {
     private readonly ViewRenderer renderer;
     private readonly Func<bool> nodeReady;
     private readonly TextWriter? log;
+    private readonly Func<byte[], CancellationToken, Task<RenderResult?>>? meshRender;
     private readonly SemaphoreSlim connections = new(MaxConnections, MaxConnections);
     private TcpListener? listener;
     private CancellationTokenSource? stop;
     private Task? loop;
 
-    public RenderService(string groupRoot, ViewRenderer renderer, Func<bool>? nodeReady = null, TextWriter? log = null) {
+    public RenderService(string groupRoot, ViewRenderer renderer, Func<bool>? nodeReady = null, TextWriter? log = null,
+            Func<byte[], CancellationToken, Task<RenderResult?>>? meshRender = null) {
         this.groupRoot = groupRoot;
         this.renderer = renderer;
         this.nodeReady = nodeReady ?? (() => ViewRenderer.FindNode(Environment.GetEnvironmentVariable) != null);
         this.log = log;
+        this.meshRender = meshRender;
     }
 
     public int Port { get; private set; }
@@ -54,9 +57,10 @@ public sealed class RenderService : IDisposable {
     }
 
     // Starts the service for a host with a region group; returns the running service (or null) and a line for the log.
-    public static (RenderService? Service, string Line) StartFor(string launcherRoot, HostProfile host, TextWriter? log = null) {
+    public static (RenderService? Service, string Line) StartFor(string launcherRoot, HostProfile host, TextWriter? log = null,
+            Func<byte[], CancellationToken, Task<RenderResult?>>? meshRender = null) {
         if (GroupRoot(host) is not { } groupRoot) return (null, "View pictures: off (no region group root in host.json's group config).");
-        var service = new RenderService(groupRoot, new ViewRenderer(launcherRoot, host.GameDirectory), log: log);
+        var service = new RenderService(groupRoot, new ViewRenderer(launcherRoot, host.GameDirectory, meshRender: meshRender), log: log);
         try {
             service.Start();
             return (service, $"View pictures: on 127.0.0.1:{service.Port} for the bot.");
@@ -167,6 +171,9 @@ public sealed class RenderService : IDisposable {
             if (read == 0) return Error(400, "The view ended early.");
             got += read;
         }
+        if (meshRender != null && body.Length > 0 && ViewRenderer.LooksLikeDump(body)
+                && await ViewRenderer.TryRenderViaMeshAsync(body, meshRender, cancel) is { Png: { } remotePng })
+            return (200, "image/png", remotePng);
         var result = await renderer.Render(body, cancel);
         if (result.Png is { } png) return (200, "image/png", png);
         log?.WriteLine("View renderer: " + result.Error);

@@ -687,7 +687,101 @@ static class LocalMeshTests {
         Require(offlineStatus is { Ready: false, TunnelsActive: 0, RequiresCustomCa: false }
             && offlineStatus.Summary == "WAN operator panel: offline (no custom CA required)", "ReadStatusAsync falls back offline on IO error");
 
-        Console.WriteLine($"PASS local mesh: {assertions} assertions; host.json mesh, PHP choice, serve argv, loopback status/doctor/shutdown, --mesh-serve, portable PHP fallback, --mesh CLI, tab helpers, WAN panel bridge.");
+        // ---- Sidecar delegation hooks: LocalTranslator, ViewRenderer, RenderService ----
+        Require(await LocalTranslator.TryTranslateViaMeshAsync("hello", "en", "es", meshTranslator: null) == null,
+            "null meshTranslator returns null for local fallback");
+        var meshTxClient = new MeshControlClient(new InlineMeshClient((op, fields) => {
+            var targetOp = fields?["target_op"]?.GetValue<string>();
+            if (op == "bsm.delegate" && targetOp == "ai.translate")
+                return new MeshReply(true, null, new JsonObject { ["ok"] = true, ["text"] = "hola" }, []);
+            return new MeshReply(false, "no capable peer", new JsonObject { ["ok"] = false, ["no_capable_peer"] = true }, []);
+        }));
+        var txDelegate = LocalTranslator.CreateMeshTranslator(meshTxClient);
+        Require(await LocalTranslator.TryTranslateViaMeshAsync("hello", "en", "es", txDelegate) == "hola",
+            "TryTranslateViaMeshAsync returns delegated translation");
+        Require(await LocalTranslator.TryTranslateViaMeshAsync("hello", "en", "es", (_, _, _, _) => throw new IOException("down")) == null,
+            "TryTranslateViaMeshAsync falls back on error");
+        Require(await LocalTranslator.TryTranslateViaMeshAsync("hello", "en", "es", async (_, _, _, _) => {
+            await Task.Delay(500);
+            return "too-late";
+        }, timeout: TimeSpan.FromMilliseconds(50)) == null,
+            "TryTranslateViaMeshAsync falls back on timeout");
+
+        byte[] goodPng = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 4, 5, 6];
+        byte[] localPng = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 7, 8, 9];
+        var validDump = System.Text.Encoding.UTF8.GetBytes("""{"region":[1,1,1,1,2],"icon_size":32,"appearances":[],"icons":[],"cells":[]}""");
+        var renderToolsLauncher = Path.Combine(dir, "render-tools");
+        var devtoolsDir = Path.Combine(renderToolsLauncher, Civ13.Launcher.ViewRender.ViewRenderer.DevtoolsFolder, "c0ffee");
+        Directory.CreateDirectory(Path.Combine(devtoolsDir, "src"));
+        File.WriteAllText(Path.Combine(devtoolsDir, "package.json"), "{}");
+        File.WriteAllText(Path.Combine(devtoolsDir, "src", "cli.js"), "console.log(1)");
+        var devtoolsHash = Civ13.Launcher.ViewRender.ViewRenderer.TreeHash(devtoolsDir);
+        var localNodeCalls = 0;
+        Task<(int, string)> LocalDraw(string _, IReadOnlyList<string> args, string __, TimeSpan ___, CancellationToken ____) {
+            localNodeCalls++;
+            File.WriteAllBytes(args[args.ToList().IndexOf("--out") + 1], localPng);
+            return Task.FromResult((0, ""));
+        }
+        var remoteRenderClient = new MeshControlClient(new InlinePayloadMeshClient((op, fields, payload) => {
+            Require(op == "bsm.delegate" && fields?["target_op"]?.GetValue<string>() == "render.view"
+                && payload != null && payload.SequenceEqual(validDump), "CreateMeshRenderDelegate sends dump bytes over render.view");
+            return new MeshReply(true, null, new JsonObject { ["ok"] = true }, goodPng);
+        }));
+        var meshRenderer = new Civ13.Launcher.ViewRender.ViewRenderer(
+            renderToolsLauncher, game, () => "/fake/node", (_, _) => throw new IOException("no dl"),
+            LocalDraw, "c0ffee", devtoolsHash,
+            meshRender: Civ13.Launcher.ViewRender.ViewRenderer.CreateMeshRenderDelegate(remoteRenderClient));
+        var remoteRes = await meshRenderer.Render(validDump, CancellationToken.None);
+        Require(remoteRes.Status == 200 && remoteRes.Png!.SequenceEqual(goodPng) && localNodeCalls == 0,
+            "ViewRenderer uses valid remote PNG without calling local node");
+
+        var badMagicRenderer = new Civ13.Launcher.ViewRender.ViewRenderer(
+            renderToolsLauncher, game, () => "/fake/node", (_, _) => throw new IOException("no dl"),
+            LocalDraw, "c0ffee", devtoolsHash,
+            meshRender: (_, _) => Task.FromResult<Civ13.Launcher.ViewRender.RenderResult?>(
+                new Civ13.Launcher.ViewRender.RenderResult(200, System.Text.Encoding.ASCII.GetBytes("bad-bytes"), null)));
+        var fbBadMagic = await badMagicRenderer.Render(validDump, CancellationToken.None);
+        Require(fbBadMagic.Status == 200 && fbBadMagic.Png!.SequenceEqual(localPng) && localNodeCalls == 1,
+            "ViewRenderer rejects bad remote PNG signature and falls back locally");
+
+        var errorRenderer = new Civ13.Launcher.ViewRender.ViewRenderer(
+            renderToolsLauncher, game, () => "/fake/node", (_, _) => throw new IOException("no dl"),
+            LocalDraw, "c0ffee", devtoolsHash,
+            meshRender: (_, _) => throw new IOException("remote render offline"));
+        var fbErr = await errorRenderer.Render(validDump, CancellationToken.None);
+        Require(fbErr.Status == 200 && fbErr.Png!.SequenceEqual(localPng) && localNodeCalls == 2,
+            "ViewRenderer falls back locally when remote render fails");
+
+        var svcGroupRoot = Path.Combine(dir, "svc-group");
+        Directory.CreateDirectory(svcGroupRoot);
+        var plainRenderer = new Civ13.Launcher.ViewRender.ViewRenderer(
+            renderToolsLauncher, game, () => "/fake/node", (_, _) => throw new IOException("no dl"),
+            LocalDraw, "c0ffee", devtoolsHash);
+        using (var svc = new Civ13.Launcher.ViewRender.RenderService(
+            svcGroupRoot, plainRenderer, () => true,
+            meshRender: (_, _) => Task.FromResult<Civ13.Launcher.ViewRender.RenderResult?>(
+                new Civ13.Launcher.ViewRender.RenderResult(200, goodPng, null)))) {
+            svc.Start();
+            using var httpClient = new TcpClient();
+            await httpClient.ConnectAsync("127.0.0.1", svc.Port);
+            var httpStream = httpClient.GetStream();
+            var head = System.Text.Encoding.ASCII.GetBytes(
+                $"POST /render HTTP/1.1\r\nHost: 127.0.0.1:{svc.Port}\r\nAuthorization: Bearer {svc.Token}\r\nContent-Length: {validDump.Length}\r\n\r\n");
+            await httpStream.WriteAsync(head);
+            await httpStream.WriteAsync(validDump);
+            using var respMs = new MemoryStream();
+            await httpStream.CopyToAsync(respMs);
+            var respBytes = respMs.ToArray();
+            var sep = respBytes.AsSpan().IndexOf("\r\n\r\n"u8);
+            var respHead = System.Text.Encoding.ASCII.GetString(respBytes, 0, sep);
+            var respBody = respBytes[(sep + 4)..];
+            Require(respHead.StartsWith("HTTP/1.1 200 OK", StringComparison.Ordinal)
+                && respBody.SequenceEqual(goodPng) && localNodeCalls == 2,
+                "RenderService serves remote meshRender PNG without hitting local node");
+            svc.Stop();
+        }
+
+        Console.WriteLine($"PASS local mesh: {assertions} assertions; host.json mesh, PHP choice, serve argv, loopback status/doctor/shutdown, --mesh-serve, portable PHP fallback, --mesh CLI, tab helpers, WAN panel bridge, sidecar delegation.");
         return assertions;
     }
 
@@ -699,5 +793,10 @@ static class LocalMeshTests {
     private sealed class InlineMeshClient(Func<string, JsonObject?, MeshReply> handler) : IMeshClient {
         public Task<MeshReply> Request(string op, JsonObject? fields = null, byte[]? payload = null, CancellationToken ct = default) =>
             Task.FromResult(handler(op, fields));
+    }
+
+    private sealed class InlinePayloadMeshClient(Func<string, JsonObject?, byte[]?, MeshReply> handler) : IMeshClient {
+        public Task<MeshReply> Request(string op, JsonObject? fields = null, byte[]? payload = null, CancellationToken ct = default) =>
+            Task.FromResult(handler(op, fields, payload));
     }
 }

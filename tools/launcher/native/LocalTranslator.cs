@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Civ13.ServerManagement.Mesh;
 
 namespace Civ13.Launcher;
 
@@ -23,6 +24,41 @@ public sealed record TranslatorStatus(bool Ok, bool Configured, bool Running, bo
 }
 
 public static class LocalTranslator {
+    public static readonly TimeSpan DefaultMeshTranslateTimeout = MeshControlClient.DefaultTranslateTimeout;
+
+    public static Func<string, string, string, CancellationToken, Task<string?>> CreateMeshTranslator(MeshControlClient client) =>
+        async (text, sourceLang, targetLang, token) => {
+            var result = await client.TranslateViaMesh(text, sourceLang, targetLang, token);
+            return result.Ok ? result.Value : null;
+        };
+
+    // Opt-in Rigmesh translation attempt (ai.translate -> edge.translate) with a bounded timeout.
+    // Returns null when disabled, unavailable, invalid, or timed out so callers fall back to local Edge.
+    public static async Task<string?> TryTranslateViaMeshAsync(
+        string text,
+        string sourceLang,
+        string targetLang,
+        Func<string, string, string, CancellationToken, Task<string?>>? meshTranslator = null,
+        TimeSpan? timeout = null,
+        CancellationToken ct = default) {
+        if (meshTranslator == null || string.IsNullOrWhiteSpace(text) || text.Length > MeshControlClient.MaxTranslateTextChars)
+            return null;
+        var limit = timeout ?? DefaultMeshTranslateTimeout;
+        if (limit <= TimeSpan.Zero) return null;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budget.CancelAfter(limit);
+        try {
+            var translated = await meshTranslator(text, sourceLang, targetLang, budget.Token).WaitAsync(budget.Token);
+            if (string.IsNullOrWhiteSpace(translated) || translated.Length > MeshControlClient.MaxTranslateTextChars * 4)
+                return null;
+            return translated;
+        } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
+            throw;
+        } catch (Exception) {
+            return null;
+        }
+    }
+
     public static TranslatorStatus ParseStatus(int exit, string output) {
         TranslatorStatus Fail(string error) => new(false, false, false, false, false, null, null, null, null, null, null, null, error);
         var line = output.Split('\n').Select(text => text.Trim()).LastOrDefault(text => text.StartsWith('{'));

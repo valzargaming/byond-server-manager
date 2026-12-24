@@ -69,14 +69,48 @@ public sealed record MeshStorageSyncResult(
     string? MissingMarker,
     string Provenance);
 
+public sealed record MeshDelegationResult(
+    string Op,
+    JsonObject Header,
+    byte[] Payload,
+    string? PeerId,
+    bool NoCapablePeer,
+    string Provenance);
+
+public sealed record MeshBuildDelegateResult(
+    string JobId,
+    string Project,
+    string Target,
+    string Status,
+    string ArtifactsScope,
+    string Provenance);
+
 // Typed client over IMeshClient for B2/B4 rigmesh node control operations (design sec. 2.1).
 public sealed class MeshControlClient(IMeshClient client) {
     public static readonly HashSet<string> AllowedTunnelPurposes = new(StringComparer.Ordinal) { "game", "transfer", "doorman", "relay_control" };
     public static readonly HashSet<string> AllowedPanelActions = new(StringComparer.Ordinal) { "start", "stop", "restart", "wake" };
     public static readonly HashSet<string> AllowedStorageScopes = new(StringComparer.Ordinal) { "records", "front_door", "savestream", "builds" };
     public static readonly HashSet<string> AllowedStorageDirections = new(StringComparer.Ordinal) { "plan", "push", "pull" };
+    public static readonly HashSet<string> AllowedDelegatedOps = new(StringComparer.Ordinal) { "ai.translate", "edge.translate", "render.view", "audio.tts_synthesize" };
+    private static readonly HashSet<string> ForbiddenDelegateArgKeys = new(StringComparer.OrdinalIgnoreCase) {
+        "command", "cmd", "shell", "argv", "script", "flags", "path", "cwd", "env",
+    };
+    private static readonly byte[] PngSignature = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    public const int MaxDelegatedFeatures = 16;
+    public const int MaxTranslateTextChars = 2000;
+    public const int MaxRenderDumpBytes = 8 * 1024 * 1024;
+    public const int MaxRenderPngBytes = 16 * 1024 * 1024;
+    public static readonly TimeSpan DefaultTranslateTimeout = TimeSpan.FromSeconds(5);
+    public static readonly TimeSpan DefaultRenderTimeout = TimeSpan.FromSeconds(15);
+    public static readonly TimeSpan DefaultBuildTimeout = TimeSpan.FromSeconds(30);
     public static readonly Regex PanelRegionId = new("^[A-Za-z0-9._-]{1,64}$", RegexOptions.CultureInvariant);
+    public static readonly Regex BuildId = new("^[A-Za-z0-9._-]{1,64}$", RegexOptions.CultureInvariant);
+    public static readonly Regex FeatureToken = new("^[A-Za-z0-9._-]{1,64}$", RegexOptions.CultureInvariant);
+    public static readonly Regex LangTag = new("^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{2,8})?$", RegexOptions.CultureInvariant);
     public static readonly Regex MarkerName = new("^[A-Za-z0-9._-]{1,128}$", RegexOptions.CultureInvariant);
+
+    public static bool HasPngSignature(ReadOnlySpan<byte> bytes) =>
+        bytes.Length >= PngSignature.Length && bytes[..PngSignature.Length].SequenceEqual(PngSignature);
 
     public async Task<MeshControlResult<JsonObject>> Hello(CancellationToken ct = default) {
         var reply = await client.Request("bsm.hello", ct: ct);
@@ -295,6 +329,200 @@ public sealed class MeshControlClient(IMeshClient client) {
             DedupedBytes: NonNegativeLong(obj, "deduped_bytes") ?? 0,
             MissingMarker: Str(obj, "missing_marker"),
             Provenance: Str(obj, "provenance") ?? "untested");
+
+    public Task<MeshControlResult<MeshDelegationResult>> DelegateOp(
+        string op,
+        JsonObject args,
+        IReadOnlyList<string>? requiredFeatures = null,
+        string? peerId = null,
+        TimeSpan? timeout = null,
+        CancellationToken ct = default) =>
+        DelegateOpWithPayload(op, args, requiredFeatures, peerId, timeout, payload: null, ct);
+
+    private async Task<MeshControlResult<MeshDelegationResult>> DelegateOpWithPayload(
+        string op,
+        JsonObject args,
+        IReadOnlyList<string>? requiredFeatures,
+        string? peerId,
+        TimeSpan? timeout,
+        byte[]? payload,
+        CancellationToken ct) {
+        if (string.IsNullOrEmpty(op) || !AllowedDelegatedOps.Contains(op))
+            throw new ArgumentException("Unsupported delegated op: " + op, nameof(op));
+        ArgumentNullException.ThrowIfNull(args);
+        foreach (var (key, _) in args) {
+            if (ForbiddenDelegateArgKeys.Contains(key))
+                throw new ArgumentException("Forbidden key in delegated args: " + key, nameof(args));
+        }
+        var fields = new JsonObject {
+            ["target_op"] = op,
+            ["args"] = args.DeepClone(),
+        };
+        if (requiredFeatures != null && requiredFeatures.Count > 0) {
+            if (requiredFeatures.Count > MaxDelegatedFeatures)
+                throw new ArgumentException($"Too many required features (max {MaxDelegatedFeatures}).", nameof(requiredFeatures));
+            var featArr = new JsonArray();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var raw in requiredFeatures) {
+                if (string.IsNullOrEmpty(raw) || raw.Contains("..", StringComparison.Ordinal) || !FeatureToken.IsMatch(raw))
+                    throw new ArgumentException("Invalid required feature token: " + raw, nameof(requiredFeatures));
+                if (seen.Add(raw)) featArr.Add(raw);
+            }
+            fields["required_features"] = featArr;
+        }
+        if (peerId != null) {
+            if (string.IsNullOrEmpty(peerId) || peerId.Contains("..", StringComparison.Ordinal) || !MeshActionPolicy.PeerId.IsMatch(peerId))
+                throw new ArgumentException("Invalid peer id.", nameof(peerId));
+            fields["peer"] = peerId;
+        }
+        var effectiveTimeout = timeout ?? DefaultRenderTimeout;
+        if (effectiveTimeout <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(timeout), "Delegation timeout must be positive.");
+        var timeoutMs = (int)Math.Clamp(effectiveTimeout.TotalMilliseconds, 1000, 300_000);
+        fields["timeout_ms"] = timeoutMs;
+
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budget.CancelAfter(effectiveTimeout);
+        MeshReply reply;
+        try {
+            reply = await client.Request("bsm.delegate", fields, payload, budget.Token).WaitAsync(budget.Token);
+        } catch (OperationCanceledException) when (!ct.IsCancellationRequested) {
+            return MeshControlResult<MeshDelegationResult>.Fail($"{op} timed out", new JsonObject { ["timed_out"] = true });
+        }
+        var result = new MeshDelegationResult(
+            Op: op,
+            Header: reply.Header,
+            Payload: reply.Payload,
+            PeerId: Str(reply.Header, "peer_id") ?? peerId,
+            NoCapablePeer: Bool(reply.Header, "no_capable_peer"),
+            Provenance: Str(reply.Header, "provenance") ?? "untested");
+        if (!reply.Ok)
+            return new MeshControlResult<MeshDelegationResult>(false, result, reply.Error ?? op + " failed", reply.Header);
+        return MeshControlResult<MeshDelegationResult>.Success(result, reply.Header);
+    }
+
+    public async Task<MeshControlResult<string>> TranslateViaMesh(
+        string text,
+        string sourceLang,
+        string targetLang,
+        CancellationToken ct = default) {
+        if (string.IsNullOrWhiteSpace(text))
+            throw new ArgumentException("Translation text must be non-empty.", nameof(text));
+        if (text.Length > MaxTranslateTextChars)
+            throw new ArgumentException($"Translation text exceeds {MaxTranslateTextChars} characters.", nameof(text));
+        var cleanSource = string.Equals(sourceLang, "auto", StringComparison.OrdinalIgnoreCase) ? "auto" : sourceLang;
+        if (cleanSource != "auto" && (string.IsNullOrEmpty(cleanSource) || !LangTag.IsMatch(cleanSource)))
+            throw new ArgumentException("Invalid source language tag.", nameof(sourceLang));
+        if (string.IsNullOrEmpty(targetLang) || !LangTag.IsMatch(targetLang))
+            throw new ArgumentException("Invalid target language tag.", nameof(targetLang));
+
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budget.CancelAfter(DefaultTranslateTimeout);
+        var args = new JsonObject {
+            ["text"] = text,
+            ["source_lang"] = cleanSource,
+            ["target_lang"] = targetLang,
+        };
+        var candidates = new (string Op, string[] Features)[] {
+            ("ai.translate", ["ai_router"]),
+            ("ai.translate", ["ollama"]),
+            ("edge.translate", ["edge_translator"]),
+        };
+        MeshControlResult<MeshDelegationResult>? lastFailure = null;
+        foreach (var (op, features) in candidates) {
+            if (budget.IsCancellationRequested) break;
+            try {
+                var attempt = await DelegateOp(op, args, features, peerId: null, timeout: DefaultTranslateTimeout, budget.Token);
+                if (attempt.Ok && attempt.Value != null) {
+                    var translated = Str(attempt.Value.Header, "text") ?? Str(attempt.Value.Header, "translation");
+                    if (!string.IsNullOrWhiteSpace(translated) && translated.Length <= MaxTranslateTextChars * 4)
+                        return MeshControlResult<string>.Success(translated, attempt.Raw);
+                    lastFailure = MeshControlResult<MeshDelegationResult>.Fail(op + " reply missing valid translation text", attempt.Raw);
+                    continue;
+                }
+                lastFailure = attempt;
+            } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
+                throw;
+            } catch (OperationCanceledException) {
+                break;
+            } catch (Exception e) {
+                lastFailure = MeshControlResult<MeshDelegationResult>.Fail(e.Message, new JsonObject());
+            }
+        }
+        return MeshControlResult<string>.Fail(
+            lastFailure?.Error ?? "translation via mesh timed out or no capable peer available",
+            lastFailure?.Raw ?? new JsonObject { ["no_capable_peer"] = true });
+    }
+
+    public async Task<MeshControlResult<byte[]>> RenderViewViaMesh(byte[] dump, CancellationToken ct = default) {
+        ArgumentNullException.ThrowIfNull(dump);
+        if (dump.Length == 0 || dump.Length > MaxRenderDumpBytes)
+            throw new ArgumentException($"View dump must be 1 byte to {MaxRenderDumpBytes} bytes.", nameof(dump));
+
+        var reply = await DelegateOpWithPayload(
+            "render.view",
+            new JsonObject { ["format"] = "png" },
+            ["node22_devtools"],
+            peerId: null,
+            timeout: DefaultRenderTimeout,
+            payload: dump,
+            ct: ct);
+        if (!reply.Ok || reply.Value == null)
+            return MeshControlResult<byte[]>.Fail(reply.Error ?? "render.view failed", reply.Raw);
+        var png = reply.Value.Payload;
+        if (png.Length > MaxRenderPngBytes || !HasPngSignature(png))
+            return MeshControlResult<byte[]>.Fail("render.view reply did not contain a valid PNG image", reply.Raw);
+        return MeshControlResult<byte[]>.Success(png, reply.Raw);
+    }
+
+    public async Task<MeshControlResult<MeshBuildDelegateResult>> DelegateBuild(
+        string project,
+        string target,
+        string? peerId = null,
+        CancellationToken ct = default) {
+        if (string.IsNullOrEmpty(project) || project.Contains("..", StringComparison.Ordinal) || !BuildId.IsMatch(project))
+            throw new ArgumentException("Invalid build project.", nameof(project));
+        if (string.IsNullOrEmpty(target) || target.Contains("..", StringComparison.Ordinal) || !BuildId.IsMatch(target))
+            throw new ArgumentException("Invalid build target.", nameof(target));
+        var fields = new JsonObject {
+            ["project"] = project,
+            ["target"] = target,
+            ["artifacts_scope"] = "builds",
+        };
+        if (peerId != null) {
+            if (string.IsNullOrEmpty(peerId) || peerId.Contains("..", StringComparison.Ordinal) || !MeshActionPolicy.PeerId.IsMatch(peerId))
+                throw new ArgumentException("Invalid peer id.", nameof(peerId));
+            fields["peer"] = peerId;
+        }
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budget.CancelAfter(DefaultBuildTimeout);
+        MeshReply reply;
+        try {
+            reply = await client.Request("bsm.build.delegate", fields, ct: budget.Token).WaitAsync(budget.Token);
+        } catch (OperationCanceledException) when (!ct.IsCancellationRequested) {
+            return MeshControlResult<MeshBuildDelegateResult>.Fail("bsm.build.delegate timed out", new JsonObject { ["timed_out"] = true });
+        }
+        if (!reply.Ok)
+            return MeshControlResult<MeshBuildDelegateResult>.Fail(reply.Error ?? "bsm.build.delegate failed", reply.Header);
+        var artifactsScope = Str(reply.Header, "artifacts_scope") ?? "";
+        if (artifactsScope != "builds")
+            return MeshControlResult<MeshBuildDelegateResult>.Fail("bsm.build.delegate returned unexpected artifacts_scope", reply.Header);
+        var status = Str(reply.Header, "status") ?? "";
+        if (status is not ("queued" or "completed"))
+            return MeshControlResult<MeshBuildDelegateResult>.Fail("bsm.build.delegate returned invalid status", reply.Header);
+        var jobId = Str(reply.Header, "job_id") ?? "";
+        if (string.IsNullOrEmpty(jobId))
+            return MeshControlResult<MeshBuildDelegateResult>.Fail("bsm.build.delegate reply missing job_id", reply.Header);
+        return MeshControlResult<MeshBuildDelegateResult>.Success(
+            new MeshBuildDelegateResult(
+                JobId: jobId,
+                Project: Str(reply.Header, "project") ?? project,
+                Target: Str(reply.Header, "target") ?? target,
+                Status: status,
+                ArtifactsScope: artifactsScope,
+                Provenance: Str(reply.Header, "provenance") ?? "untested"),
+            reply.Header);
+    }
 
     private static void ValidateRelativePath(string relPath, string paramName) {
         if (relPath.Length == 0) return;
