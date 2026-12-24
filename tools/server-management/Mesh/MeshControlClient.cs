@@ -65,6 +65,37 @@ public sealed class MeshControlClient(IMeshClient client) {
         return MeshControlResult<IReadOnlyList<MeshPeerSummary>>.Success(list, reply.Header);
     }
 
+    public async Task<MeshControlResult<MeshHostMetrics>> Metrics(string? peerId = null, CancellationToken ct = default) {
+        JsonObject? fields = null;
+        if (peerId != null) {
+            if (string.IsNullOrEmpty(peerId) || !MeshActionPolicy.PeerId.IsMatch(peerId))
+                throw new ArgumentException("Invalid peer id.", nameof(peerId));
+            fields = new JsonObject { ["peer"] = peerId };
+        }
+        var reply = await client.Request("bsm.metrics", fields, ct: ct);
+        if (!reply.Ok)
+            return MeshControlResult<MeshHostMetrics>.Fail(reply.Error ?? "bsm.metrics failed", reply.Header);
+        return MeshControlResult<MeshHostMetrics>.Success(ParseHostMetrics(reply.Header, peerId), reply.Header);
+    }
+
+    public static MeshHostMetrics ParseHostMetrics(JsonObject obj, string? fallbackHostId = null) {
+        var rawHostId = Str(obj, "host_id");
+        var hostId = !string.IsNullOrWhiteSpace(rawHostId)
+            ? rawHostId
+            : !string.IsNullOrWhiteSpace(fallbackHostId)
+                ? fallbackHostId
+                : Str(obj, "peer_id") ?? "";
+        var online = Bool(obj, "online");
+        var isPrimary = Bool(obj, "is_primary");
+        var hasRelay = Bool(obj, "has_relay");
+        // Do not substitute logical_cores for free_cores: missing headroom must stay null so placement stays unknown.
+        var freeCores = NonNegativeDouble(obj, "free_cores");
+        var freeMemoryMb = NonNegativeDouble(obj, "free_memory_mb");
+        var freeDiskMb = NonNegativeDouble(obj, "free_disk_mb");
+        var usedPorts = ReadPorts(obj["used_ports"]);
+        return new MeshHostMetrics(hostId, online, isPrimary, hasRelay, freeCores, freeMemoryMb, freeDiskMb, usedPorts);
+    }
+
     public async Task<MeshControlResult<MeshPairOffer>> PairBegin(
         IReadOnlyCollection<string> scopes,
         int ttlSeconds = 300,
@@ -218,6 +249,31 @@ public sealed class MeshControlClient(IMeshClient client) {
         foreach (var item in arr)
             if (item is JsonValue v && v.TryGetValue<string>(out var s) && s.Length > 0) list.Add(s);
         return list;
+    }
+
+    private static HashSet<int> ReadPorts(JsonNode? node) {
+        var ports = new HashSet<int>();
+        if (node is not JsonArray arr) return ports;
+        foreach (var item in arr) {
+            if (item is not JsonValue v) continue;
+            int port;
+            if (v.TryGetValue<int>(out var i)) port = i;
+            else if (v.TryGetValue<long>(out var l) && l is >= int.MinValue and <= int.MaxValue) port = (int)l;
+            else continue;
+            if (port is >= 1 and <= 65535) ports.Add(port);
+        }
+        return ports;
+    }
+
+    private static double? NonNegativeDouble(JsonObject obj, string name) {
+        if (obj[name] is not JsonValue v) return null;
+        double d;
+        if (v.TryGetValue<double>(out var dv)) d = dv;
+        else if (v.TryGetValue<int>(out var iv)) d = iv;
+        else if (v.TryGetValue<long>(out var lv)) d = lv;
+        else if (v.TryGetValue<decimal>(out var mv)) d = (double)mv;
+        else return null;
+        return double.IsFinite(d) && d >= 0.0 ? d : null;
     }
 
     private static string? Str(JsonObject obj, string name) =>

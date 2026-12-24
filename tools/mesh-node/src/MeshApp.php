@@ -32,6 +32,7 @@ final class MeshApp
 
     private const array ALLOWED_SCOPES = ['observe', 'lifecycle', 'control'];
     private const array ALLOWED_TUNNEL_PURPOSES = ['game', 'transfer', 'doorman', 'relay_control'];
+    private const array ALLOWED_PROVENANCES = ['measured', 'simulated', 'untested'];
     private const array ALLOWED_SCRIPTS = ['shard_group', 'gaia_host', 'transfer_agent'];
     private const array FORBIDDEN_FLAGS = [
         '--config', '--store', '--peer-store', '--peer-url', '--peer-token-file',
@@ -43,6 +44,7 @@ final class MeshApp
 
     private readonly ?PersistentNodeState $state;
     private readonly TunnelClient $tunnels;
+    private readonly ?string $hostId;
 
     /** @var array<string, array{token: PairingToken, scopes: list<CapabilityScope>, expires_unix: int}> */
     private array $pendingOffers = [];
@@ -79,9 +81,15 @@ final class MeshApp
         private readonly Node $node,
         ?PersistentNodeState $state = null,
         ?TunnelClient $tunnels = null,
+        ?string $hostId = null,
     ) {
         $this->state = $state;
         $this->tunnels = $tunnels ?? new TunnelClient($node->identity, $node->trustStore, $node->loop);
+        $rawHostId = $hostId ?? getenv('CIV13_HOST_ID');
+        $trimmedHostId = is_string($rawHostId) ? trim($rawHostId) : '';
+        $this->hostId = $trimmedHostId !== '' && preg_match(self::PEER_ID_PATTERN, $trimmedHostId) === 1
+            ? $trimmedHostId
+            : null;
         if ($this->state !== null) {
             $this->endpoints = $this->state->loadPeerEndpoints();
         }
@@ -91,10 +99,12 @@ final class MeshApp
         Node $node,
         ?PersistentNodeState $state = null,
         ?TunnelClient $tunnels = null,
+        ?string $hostId = null,
     ): self {
-        $app = new self($node, $state, $tunnels);
+        $app = new self($node, $state, $tunnels, $hostId);
         $node->registerIpcOp('bsm.hello', $app->hello(...));
         $node->registerIpcOp('bsm.peers', $app->peers(...));
+        $node->registerIpcOp('bsm.metrics', $app->metricsIpc(...));
         $node->registerIpcOp('bsm.pair.begin', $app->pairBegin(...));
         $node->registerIpcOp('bsm.pair.accept', $app->pairAccept(...));
         $node->registerIpcOp('bsm.revoke', $app->revoke(...));
@@ -104,6 +114,7 @@ final class MeshApp
         $node->registerIpcOp('bsm.invoke', $app->invokeIpc(...));
         $node->registerIpcOp('bsm.tunnels', $app->handleTunnels(...));
 
+        $node->registerNetworkOp('bsm.metrics', CapabilityScope::Observe, $app->metricsNetwork(...));
         $node->registerNetworkOp('bsm.invoke', self::resolveInvokeScope(...), $app->invokeNetwork(...));
         $node->onStop($app->shutdown(...));
 
@@ -161,6 +172,161 @@ final class MeshApp
         }
 
         return new Frame(['ok' => true, 'peers' => $rows]);
+    }
+
+    /**
+     * Local or remote peer host headroom telemetry (`bsm.metrics`).
+     * Never substitutes `logical_cores` for `free_cores`: unmeasured headroom stays null.
+     *
+     * @return PromiseInterface<Frame>
+     */
+    public function metricsIpc(Frame $request): PromiseInterface
+    {
+        $peerId = $request->header['peer'] ?? null;
+        if ($peerId === null || $peerId === '') {
+            return resolve(new Frame(['ok' => true, ...$this->buildMetrics()]));
+        }
+        if (!is_string($peerId) || preg_match(self::PEER_ID_PATTERN, $peerId) !== 1) {
+            return resolve(new Frame(['error' => 'invalid peer id']));
+        }
+        if ($peerId === $this->node->identity->peerId) {
+            return resolve(new Frame(['ok' => true, ...$this->buildMetrics()]));
+        }
+        $peer = $this->node->trustStore->get($peerId);
+        if ($peer === null || $peer->revoked || $peer->isExpired()) {
+            return resolve(new Frame(['error' => 'peer is not trusted or has been revoked']));
+        }
+        $endpoints = $this->currentEndpoints();
+        if (!isset($endpoints[$peerId])) {
+            return resolve(new Frame(['error' => 'no endpoint configured for peer ' . $peerId]));
+        }
+
+        $timeoutMs = is_int($request->header['timeout_ms'] ?? null)
+            ? max(1000, min(30_000, $request->header['timeout_ms']))
+            : 5_000;
+
+        $client = new TcpTransportClient(
+            'tcp://' . $endpoints[$peerId],
+            $this->node->identity,
+            $this->node->trustStore,
+            $timeoutMs / 1000.0,
+            $this->node->loop,
+        );
+
+        return $client->sendFrame(new Frame(['op' => 'bsm.metrics']))->then(
+            function (Frame $reply) use ($peerId): Frame {
+                $this->lastSeen[$peerId] = time();
+
+                return $reply;
+            },
+            static fn (Throwable $e): Frame => new Frame([
+                'ok' => false,
+                'timed_out' => str_contains(strtolower($e->getMessage()), 'timed out'),
+                'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+            ]),
+        );
+    }
+
+    /**
+     * Inbound R3 network handler for `bsm.metrics` (scope: `observe`).
+     */
+    public function metricsNetwork(Frame $frame, string $remotePeerId): Frame
+    {
+        $peer = $this->node->trustStore->get($remotePeerId);
+        if ($peer === null || $peer->revoked || $peer->isExpired()) {
+            return new Frame(['error' => 'untrusted peer']);
+        }
+        $this->lastSeen[$remotePeerId] = time();
+
+        return new Frame(['ok' => true, ...$this->buildMetrics()]);
+    }
+
+    /**
+     * @return array{
+     *   host_id: ?string,
+     *   peer_id: string,
+     *   online: true,
+     *   free_cores: ?float,
+     *   logical_cores: ?int,
+     *   free_memory_mb: ?float,
+     *   total_memory_mb: ?float,
+     *   free_disk_mb: ?float,
+     *   used_ports: list<int>,
+     *   features: list<string>,
+     *   os_env: string,
+     *   provenance: string
+     * }
+     */
+    private function buildMetrics(): array
+    {
+        $raw = method_exists($this->node, 'hostMetrics') ? $this->node->hostMetrics() : [];
+        $logicalCores = is_int($raw['logical_cores'] ?? null) && $raw['logical_cores'] > 0
+            ? $raw['logical_cores']
+            : null;
+        $freeCores = self::sanitizeNonNegativeFloat($raw['free_cores'] ?? null, 2);
+        $freeMemoryMb = self::sanitizeNonNegativeFloat($raw['free_memory_mb'] ?? null, 1);
+        $totalMemoryMb = self::sanitizeNonNegativeFloat($raw['total_memory_mb'] ?? null, 1);
+        $freeDiskMb = self::sanitizeNonNegativeFloat($raw['free_disk_mb'] ?? null, 1);
+
+        $usedPortsMap = [];
+        foreach ($this->tunnelSpecs as $spec) {
+            if ($spec['active'] && $spec['local_port'] >= 1024 && $spec['local_port'] <= 65535) {
+                $usedPortsMap[$spec['local_port']] = true;
+            }
+        }
+        $usedPorts = array_keys($usedPortsMap);
+        sort($usedPorts, SORT_NUMERIC);
+
+        $features = [];
+        $rawFeatures = $this->state?->loadVerifiedFeatures() ?? [];
+        foreach ($rawFeatures as $feature) {
+            if (!is_string($feature)) {
+                continue;
+            }
+            $clean = trim($feature);
+            if ($clean === '' || strlen($clean) > 64 || preg_match('/[\x00-\x1f\x7f]/', $clean) === 1) {
+                continue;
+            }
+            if (!in_array($clean, $features, true)) {
+                $features[] = $clean;
+            }
+        }
+
+        $rawOsEnv = $raw['os_env'] ?? null;
+        $osEnv = is_string($rawOsEnv) && $rawOsEnv !== '' ? $rawOsEnv : $this->node->osEnv->value;
+
+        $rawProvenance = $raw['provenance'] ?? null;
+        $provenance = is_string($rawProvenance) && in_array($rawProvenance, self::ALLOWED_PROVENANCES, true)
+            ? $rawProvenance
+            : 'untested';
+
+        return [
+            'host_id' => $this->hostId,
+            'peer_id' => $this->node->identity->peerId,
+            'online' => true,
+            'free_cores' => $freeCores,
+            'logical_cores' => $logicalCores,
+            'free_memory_mb' => $freeMemoryMb,
+            'total_memory_mb' => $totalMemoryMb,
+            'free_disk_mb' => $freeDiskMb,
+            'used_ports' => $usedPorts,
+            'features' => $features,
+            'os_env' => $osEnv,
+            'provenance' => $provenance,
+        ];
+    }
+
+    private static function sanitizeNonNegativeFloat(mixed $value, int $precision): ?float
+    {
+        if (!is_int($value) && !is_float($value)) {
+            return null;
+        }
+        $float = (float) $value;
+        if (!is_finite($float) || $float < 0.0) {
+            return null;
+        }
+
+        return round($float, $precision);
     }
 
     public function pairBegin(Frame $request): Frame

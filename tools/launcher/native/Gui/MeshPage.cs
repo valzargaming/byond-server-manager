@@ -136,7 +136,7 @@ internal sealed partial class LauncherWindow {
         return page;
     }
 
-    private string BuildMeshOverview(IReadOnlyList<string> statusDetails) {
+    private string BuildMeshOverview(IReadOnlyList<string> statusDetails, IReadOnlyList<MeshHostMetrics>? hostMetrics = null) {
         var lines = new List<string>(statusDetails);
         if (lines.Count > 0) lines.Add("");
         var tunnels = LocalMesh.PlanTunnels(host?.Control);
@@ -145,7 +145,7 @@ internal sealed partial class LauncherWindow {
         foreach (var line in tunnels.Lines) lines.Add("  " + line);
         lines.Add("");
         lines.Add("Placement proposals (advisory):");
-        foreach (var line in LocalMesh.FormatPlacementPreview(host?.Control)) lines.Add("  " + line);
+        foreach (var line in LocalMesh.FormatPlacementPreview(host?.Control, hostMetrics)) lines.Add("  " + line);
         return string.Join(Environment.NewLine, lines);
     }
 
@@ -184,6 +184,7 @@ internal sealed partial class LauncherWindow {
             status = new MeshStatus(false, "Not answering", [e.Message]);
         }
         IReadOnlyList<MeshPeerSummary>? peers = null;
+        IReadOnlyList<MeshHostMetrics>? hostMetrics = null;
         if (status.Running && !renderMode) {
             var (control, _) = LocalMesh.ControlClient(stateDir, TimeSpan.FromSeconds(5));
             if (control != null) {
@@ -192,6 +193,10 @@ internal sealed partial class LauncherWindow {
                     if (res.Ok && res.Value != null) peers = res.Value;
                 } catch (Exception e) when (e is IOException or TimeoutException or System.Net.Sockets.SocketException or InvalidDataException) {
                     // Older sidecars may not implement bsm.peers yet.
+                }
+                var hostControl = host?.Control;
+                if (hostControl != null) {
+                    hostMetrics = await Task.Run(() => LocalMesh.FetchHostMetricsAsync(hostControl, control));
                 }
             }
         }
@@ -212,7 +217,7 @@ internal sealed partial class LauncherWindow {
         if (peers != null) UpdatePeerList(peers);
         else if (!status.Running && meshPeers != null) meshPeers.Items.Clear();
         if (!meshShowingSpecial && meshDetails != null)
-            meshDetails.Text = BuildMeshOverview(status.Details);
+            meshDetails.Text = BuildMeshOverview(status.Details, hostMetrics);
         UpdateMeshButtons();
     }
 

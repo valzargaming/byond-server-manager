@@ -938,6 +938,21 @@ Console.WriteLine($"Mesh client tests passed ({assertions} assertions).");
                     ["local_port"] = 1720, ["remote_port"] = 1720, ["active"] = true,
                 }),
             }, []),
+            "bsm.metrics" => fields?["peer"]?.GetValue<string>() == "peer-box2"
+                ? new MeshReply(true, null, new JsonObject {
+                    ["ok"] = true, ["host_id"] = "box2", ["peer_id"] = "peer-box2", ["online"] = true,
+                    ["is_primary"] = false, ["has_relay"] = false,
+                    ["free_cores"] = 8, ["logical_cores"] = 16,
+                    ["free_memory_mb"] = 8192.5, ["total_memory_mb"] = 16384, ["free_disk_mb"] = 60000,
+                    ["used_ports"] = new JsonArray(1720),
+                }, [])
+                : new MeshReply(true, null, new JsonObject {
+                    ["ok"] = true, ["host_id"] = "box1", ["peer_id"] = "peer-box1", ["online"] = true,
+                    ["is_primary"] = true, ["has_relay"] = true,
+                    ["free_cores"] = 1.5, ["logical_cores"] = 4,
+                    ["free_memory_mb"] = 1024, ["total_memory_mb"] = 8192, ["free_disk_mb"] = 8192,
+                    ["used_ports"] = new JsonArray(1714),
+                }, []),
             _ => new MeshReply(false, "nope", new JsonObject(), []),
         };
     });
@@ -945,6 +960,26 @@ Console.WriteLine($"Mesh client tests passed ({assertions} assertions).");
     CCheck((await ctrl.Hello()).Ok && (await ctrl.Doctor()).Ok, "hello and doctor");
     var peers = await ctrl.Peers();
     CCheck(peers.Ok && peers.Value!.Count == 1 && peers.Value[0] is { PeerId: "peer-box2", Connected: true }, "peers parsed");
+    var localMetrics = await ctrl.Metrics();
+    CCheck(localMetrics.Ok && lastOp == "bsm.metrics" && lastFields == null
+        && localMetrics.Value is { HostId: "box1", Online: true, IsPrimary: true, HasRelay: true, FreeCores: 1.5, FreeMemoryMb: 1024, FreeDiskMb: 8192 }
+        && localMetrics.Value.UsedPorts.SetEquals([1714]), "local bsm.metrics parsed");
+    var peerMetrics = await ctrl.Metrics("peer-box2");
+    CCheck(peerMetrics.Ok && lastOp == "bsm.metrics" && lastFields?["peer"]?.GetValue<string>() == "peer-box2"
+        && peerMetrics.Value is { HostId: "box2", Online: true, IsPrimary: false, HasRelay: false, FreeCores: 8.0, FreeMemoryMb: 8192.5, FreeDiskMb: 60000 }
+        && peerMetrics.Value.UsedPorts.SetEquals([1720]), "peer bsm.metrics parsed");
+    var noFreeCores = MeshControlClient.ParseHostMetrics(new JsonObject {
+        ["host_id"] = "", ["peer_id"] = "peer-box3", ["online"] = true,
+        ["free_cores"] = null, ["logical_cores"] = 12,
+        ["free_memory_mb"] = 4096, ["free_disk_mb"] = 20000,
+    }, fallbackHostId: "box3");
+    CCheck(noFreeCores is { HostId: "box3", Online: true, FreeCores: null, FreeMemoryMb: 4096, FreeDiskMb: 20000 },
+        "ParseHostMetrics uses fallbackHostId and keeps free_cores null instead of copying logical_cores");
+    var badMetrics = MeshControlClient.ParseHostMetrics(new JsonObject {
+        ["peer_id"] = "peer-bad", ["free_cores"] = -1, ["free_memory_mb"] = double.NaN, ["used_ports"] = new JsonArray(0, 70000, 1730, "bad"),
+    });
+    CCheck(badMetrics is { HostId: "peer-bad", Online: false, FreeCores: null, FreeMemoryMb: null, FreeDiskMb: null }
+        && badMetrics.UsedPorts.SetEquals([1730]), "ParseHostMetrics fails closed on omitted online and sanitizes invalid values");
     var offer = await ctrl.PairBegin([MeshScopes.Observe], 300);
     CCheck(offer.Ok && offer.Value!.Token == "tok-abc123" && lastOp == "bsm.pair.begin", "pair-begin parsed");
     CCheck((await ctrl.PairAccept("tok-abc123", "10.0.0.2:7777", [MeshScopes.Observe])).Ok
@@ -990,6 +1025,7 @@ Console.WriteLine($"Mesh client tests passed ({assertions} assertions).");
     ]);
     CCheck(synced.Ok && synced.Value!.Count == 1 && synced.Value[0].Active && lastFields?["action"]?.GetValue<string>() == "sync", "tunnels sync ok (including relay_control)");
     CCheck((await ctrl.Tunnels()).Ok, "tunnels list ok");
+    await CThrowsAsync<ArgumentException>(() => ctrl.Metrics("../bad"), "invalid peer id rejected in Metrics");
     await CThrowsAsync<ArgumentException>(() => ctrl.PairBegin(["admin"]), "bad scope rejected in PairBegin");
     await CThrowsAsync<ArgumentOutOfRangeException>(() => ctrl.PairBegin([MeshScopes.Observe], 5), "short TTL rejected");
     await CThrowsAsync<ArgumentException>(() => ctrl.PairAccept("bad token", null, [MeshScopes.Observe]), "whitespace token rejected");
@@ -1002,6 +1038,22 @@ Console.WriteLine($"Mesh client tests passed ({assertions} assertions).");
     await CThrowsAsync<ArgumentException>(() => ctrl.SyncTunnels([new MeshTunnelSpec("game", "a", "b", "peer-1", 80, 80)]), "privileged tunnel port rejected");
     var errorClient = new MeshControlClient(new FakeMeshClient((_, _) => new MeshReply(false, "boom", new JsonObject(), [])));
     CCheck((await errorClient.Peers()) is { Ok: false, Error: "boom" }, "error reply propagated");
+    CCheck((await errorClient.Metrics()) is { Ok: false, Error: "boom" }, "metrics error reply propagated");
+
+    // End-to-end RegionPlacement.Plan from parsed bsm.metrics payloads.
+    var planNow = DateTimeOffset.Parse("2026-06-01T12:00:00Z");
+    var parsedHosts = new[] { localMetrics.Value!, peerMetrics.Value!, noFreeCores };
+    var parsedDemands = new[] {
+        new RegionDemand("alpha", "box1", Players: 0, 1, 512, 1024, [1799]),
+        new RegionDemand("beta", "box1", Players: 2, 1, 512, 1024, [1798]),
+        new RegionDemand("gamma", "box3", Players: 0, 1, 512, 1024, [1797]),
+    };
+    var parsedPlan = RegionPlacement.Plan(parsedDemands, parsedHosts, planNow);
+    CCheck(parsedPlan.Count == 3
+        && parsedPlan[0] is { RegionId: "alpha", Verdict: PlacementVerdict.Benefits, ToHostId: "box2", OperatorApprovalRequired: true }
+        && parsedPlan[1] is { RegionId: "beta", Verdict: PlacementVerdict.DoesNotBenefit, ToHostId: null, OperatorApprovalRequired: true }
+        && parsedPlan[2] is { RegionId: "gamma", Verdict: PlacementVerdict.Unknown, ToHostId: null, OperatorApprovalRequired: true },
+        "RegionPlacement.Plan produces Benefits/DoesNotBenefit/Unknown from parsed bsm.metrics payloads");
     Console.WriteLine($"Mesh config and control client tests passed ({cfgAssertions} assertions).");
 }
 
@@ -1026,6 +1078,14 @@ if (!string.IsNullOrWhiteSpace(e2eState)) {
     CheckE2e(liveHello.Header["network_exposed"]?.GetValue<bool>() == false, "e2e network_exposed false");
     var liveDoctor = await live.Request("doctor");
     CheckE2e(liveDoctor.Ok && liveDoctor.Header["toolchains"] is JsonObject toolchains && toolchains.ContainsKey("php"), "e2e doctor ok with toolchains.php");
+    var liveMetrics = await live.Request("bsm.metrics");
+    CheckE2e(liveMetrics.Ok
+        && liveMetrics.Header["online"]?.GetValue<bool>() == true
+        && liveMetrics.Text("peer_id") == liveHello.Text("peer_id")
+        && liveMetrics.Header["used_ports"] is JsonArray
+        && liveMetrics.Header["features"] is JsonArray
+        && liveMetrics.Text("provenance") is "measured" or "simulated" or "untested",
+        "e2e bsm.metrics ok with sanitized telemetry");
     var liveDenied = await new MeshClient(e2eInfo!.Port, new string('0', 64), TimeSpan.FromSeconds(5)).Request("bsm.hello");
     CheckE2e(!liveDenied.Ok && liveDenied.Error == "unauthorized", "e2e wrong token refused");
     var liveUnknown = await live.Request("bsm.unknown_test_op");

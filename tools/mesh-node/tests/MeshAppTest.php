@@ -279,6 +279,209 @@ final class MeshAppTest extends TestCase
         $echo->close();
     }
 
+    public function testMetricsOverLoopbackIpcAndFeatures(): void
+    {
+        $state = $this->tempDir();
+        $pState = new PersistentNodeState($state);
+        $pState->saveVerifiedFeatures(['avx2', 'nvenc']);
+        $loop = Loop::get();
+        $node = Node::localOnly(new EnvDoctor([]), $loop);
+        MeshApp::register($node, $pState, hostId: 'box1');
+        $info = (new IpcService($node, $state))->start();
+        $token = trim((string) file_get_contents($state . DIRECTORY_SEPARATOR . 'ipc-token'));
+        $port = (int) $info['port'];
+
+        $reply = $this->request($port, ['op' => 'bsm.metrics', 'token' => $token]);
+        self::assertTrue($reply->header['ok'] ?? false);
+        self::assertSame('box1', $reply->header['host_id']);
+        self::assertSame($node->identity->peerId, $reply->header['peer_id']);
+        self::assertTrue($reply->header['online'] ?? false);
+        self::assertArrayHasKey('free_cores', $reply->header);
+        self::assertNull($reply->header['free_cores'], 'free_cores stays null when rigmesh does not measure idle CPU cores');
+        self::assertArrayHasKey('logical_cores', $reply->header);
+        self::assertArrayHasKey('free_memory_mb', $reply->header);
+        self::assertArrayHasKey('total_memory_mb', $reply->header);
+        self::assertArrayHasKey('free_disk_mb', $reply->header);
+        self::assertSame([], $reply->header['used_ports']);
+        self::assertSame(['avx2', 'nvenc'], $reply->header['features']);
+        self::assertContains($reply->header['provenance'], ['measured', 'simulated', 'untested']);
+
+        $denied = $this->request($port, ['op' => 'bsm.metrics', 'token' => str_repeat('0', 64)]);
+        self::assertSame('unauthorized', $denied->header['error'] ?? null);
+
+        $invalidPeer = $this->request($port, ['op' => 'bsm.metrics', 'token' => $token, 'peer' => '../bad']);
+        self::assertArrayHasKey('error', $invalidPeer->header);
+
+        $node->stop();
+    }
+
+    public function testTwoNodeEncryptedMetricsScopeRevocationAndRelayControlTunnel(): void
+    {
+        $loop = Loop::get();
+        $stateA = $this->tempDir();
+        $stateB = $this->tempDir();
+        $pStateA = new PersistentNodeState($stateA);
+        $pStateB = new PersistentNodeState($stateB);
+        $pStateB->saveVerifiedFeatures(['sse42']);
+
+        $idA = $pStateA->loadOrCreateIdentity();
+        $idB = $pStateB->loadOrCreateIdentity();
+
+        $trustA = new TrustStore();
+        $trustA->trust($idB->publicKey, 'node-b', [CapabilityScope::Observe]);
+
+        $trustB = new TrustStore();
+        $trustB->trust($idA->publicKey, 'node-a', [CapabilityScope::Observe]);
+
+        $policy = new SharePolicy(
+            networkEnabled: true,
+            enabledScopes: [CapabilityScope::Observe, CapabilityScope::Lifecycle, CapabilityScope::Control],
+        );
+
+        $echo = new SocketServer('127.0.0.1:0', [], $loop);
+        $echoPort = (int) parse_url((string) $echo->getAddress(), PHP_URL_PORT);
+        $echo->on('connection', static function (ConnectionInterface $conn): void {
+            $conn->on('data', static function (string $data) use ($conn): void {
+                $conn->write($data);
+            });
+        });
+
+        $nodeA = new Node(new EnvDoctor([]), new HardwareRegistry([new PhpCpuBackend()]), loop: $loop, identity: $idA, trustStore: $trustA, policy: $policy);
+        $nodeB = new Node(new EnvDoctor([]), new HardwareRegistry([new PhpCpuBackend()]), loop: $loop, identity: $idB, trustStore: $trustB, policy: $policy);
+
+        $appA = MeshApp::register($nodeA, $pStateA, hostId: 'box1');
+        MeshApp::register($nodeB, $pStateB, hostId: 'box2');
+
+        $netB = $nodeB->startNetworkListener(static fn (Frame $f): Frame => new Frame(['error' => 'unsupported']), '127.0.0.1:0');
+        $tunB = $nodeB->startTunnelServer([$echoPort], '127.0.0.1:0');
+        $pStateA->savePeerEndpoint($idB->peerId, substr($netB, 6));
+
+        $infoA = (new IpcService($nodeA, $stateA))->start();
+        $tokA = trim((string) file_get_contents($stateA . DIRECTORY_SEPARATOR . 'ipc-token'));
+
+        // Remote bsm.metrics works when Node A holds Observe scope on Node B.
+        $remoteMetrics = $this->request((int) $infoA['port'], [
+            'op' => 'bsm.metrics',
+            'token' => $tokA,
+            'peer' => $idB->peerId,
+        ]);
+        self::assertTrue($remoteMetrics->header['ok'] ?? false);
+        self::assertSame('box2', $remoteMetrics->header['host_id']);
+        self::assertSame($idB->peerId, $remoteMetrics->header['peer_id']);
+        self::assertTrue($remoteMetrics->header['online'] ?? false);
+        self::assertNull($remoteMetrics->header['free_cores']);
+        self::assertSame(['sse42'], $remoteMetrics->header['features']);
+        self::assertContains($remoteMetrics->header['provenance'], ['measured', 'simulated', 'untested']);
+
+        // Without Observe scope (only Lifecycle), R3 bsm.metrics is refused.
+        $trustB->trust($idA->publicKey, 'node-a', [CapabilityScope::Lifecycle]);
+        $noObserve = $this->request((int) $infoA['port'], [
+            'op' => 'bsm.metrics',
+            'token' => $tokA,
+            'peer' => $idB->peerId,
+        ]);
+        self::assertArrayHasKey('error', $noObserve->header);
+
+        // Once revoked on Node B, R3 bsm.metrics is refused.
+        $trustB->revoke($idA->peerId);
+        $revoked = $this->request((int) $infoA['port'], [
+            'op' => 'bsm.metrics',
+            'token' => $tokA,
+            'peer' => $idB->peerId,
+        ]);
+        self::assertArrayHasKey('error', $revoked->header);
+
+        // Restore trust on Node B and verify relay_control tunnel sync, used_ports reporting, and teardown.
+        $trustB->trust($idA->publicKey, 'node-a', [CapabilityScope::Observe, CapabilityScope::Lifecycle, CapabilityScope::Control]);
+        $pStateA->savePeerEndpoint($idB->peerId, substr($tunB, 6));
+
+        $probe = stream_socket_server('tcp://127.0.0.1:0');
+        self::assertIsResource($probe);
+        $localPort = (int) parse_url('tcp://' . stream_socket_get_name($probe, false), PHP_URL_PORT);
+        fclose($probe);
+
+        $badPurpose = $this->request((int) $infoA['port'], [
+            'op' => 'bsm.tunnels',
+            'token' => $tokA,
+            'action' => 'sync',
+            'tunnels' => [[
+                'purpose' => 'ssh',
+                'region' => 'relay',
+                'host' => 'box2',
+                'peer_id' => $idB->peerId,
+                'local_port' => $localPort,
+                'remote_port' => $echoPort,
+                'bind' => '127.0.0.1',
+            ]],
+        ]);
+        self::assertArrayHasKey('error', $badPurpose->header);
+
+        $synced = $this->request((int) $infoA['port'], [
+            'op' => 'bsm.tunnels',
+            'token' => $tokA,
+            'action' => 'sync',
+            'tunnels' => [[
+                'purpose' => 'relay_control',
+                'region' => 'relay',
+                'host' => 'box2',
+                'peer_id' => $idB->peerId,
+                'local_port' => $localPort,
+                'remote_port' => $echoPort,
+                'bind' => '127.0.0.1',
+            ]],
+        ]);
+        self::assertTrue($synced->header['ok'] ?? false);
+        self::assertSame('relay_control', $synced->header['tunnels'][0]['purpose']);
+        self::assertTrue($synced->header['tunnels'][0]['active'] ?? false);
+
+        $localMetricsWithTunnel = $this->request((int) $infoA['port'], ['op' => 'bsm.metrics', 'token' => $tokA]);
+        self::assertContains($localPort, $localMetricsWithTunnel->header['used_ports']);
+
+        $echoed = '';
+        $timer = $loop->addTimer(4.0, static fn () => $loop->stop());
+        (new Connector(['dns' => false, 'timeout' => 3.0], $loop))->connect("127.0.0.1:{$localPort}")->then(
+            static function (ConnectionInterface $conn) use (&$echoed, $loop): void {
+                $conn->on('data', static function (string $chunk) use (&$echoed, $conn, $loop): void {
+                    $echoed .= $chunk;
+                    if ($echoed === 'relay-ctrl-ok') {
+                        $conn->close();
+                        $loop->stop();
+                    }
+                });
+                $conn->write('relay-ctrl-ok');
+            },
+            static fn () => $loop->stop(),
+        );
+        $loop->run();
+        $loop->cancelTimer($timer);
+        self::assertSame('relay-ctrl-ok', $echoed);
+
+        // Tear down via sync with empty list and verify used_ports clears.
+        $cleared = $this->request((int) $infoA['port'], [
+            'op' => 'bsm.tunnels',
+            'token' => $tokA,
+            'action' => 'sync',
+            'tunnels' => [],
+        ]);
+        self::assertTrue($cleared->header['ok'] ?? false);
+        self::assertSame([], $cleared->header['tunnels']);
+        $localMetricsAfter = $this->request((int) $infoA['port'], ['op' => 'bsm.metrics', 'token' => $tokA]);
+        self::assertNotContains($localPort, $localMetricsAfter->header['used_ports']);
+
+        // Calling revoke locally also removes peer trust and blocks outbound bsm.metrics.
+        $appA->revoke(new Frame(['op' => 'bsm.revoke', 'peer_id' => $idB->peerId]));
+        $afterLocalRevoke = $this->request((int) $infoA['port'], [
+            'op' => 'bsm.metrics',
+            'token' => $tokA,
+            'peer' => $idB->peerId,
+        ]);
+        self::assertArrayHasKey('error', $afterLocalRevoke->header);
+
+        $nodeA->stop();
+        $nodeB->stop();
+        $echo->close();
+    }
+
     private function tempDir(): string
     {
         $dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'bsm-mesh-test-' . bin2hex(random_bytes(6));

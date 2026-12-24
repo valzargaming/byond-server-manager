@@ -586,6 +586,40 @@ static class LocalMeshTests {
         var livePreview = LocalMesh.FormatPlacementPreview(multiControl, liveMetrics, DateTimeOffset.UtcNow, livePlayers);
         Require(livePreview.Any(l => l.StartsWith("mainland: benefits (box1 -> box2)") && l.Contains("operator approval required")),
             "multi-host live placement preview proposes move with operator approval: " + string.Join(" | ", livePreview));
+        var offlineFetched = await LocalMesh.FetchHostMetricsAsync(multiControl, client: null);
+        Require(offlineFetched.Count == 2 && offlineFetched.All(h => !h.Online && h.FreeCores == null),
+            "FetchHostMetricsAsync with null client returns offline stubs");
+        var fetchedClient = new MeshControlClient(new InlineMeshClient((op, fields) => {
+            Require(op == "bsm.metrics", "FetchHostMetricsAsync queries bsm.metrics");
+            var peer = fields?["peer"]?.GetValue<string>();
+            if (peer == null) {
+                return new MeshReply(true, null, new JsonObject {
+                    ["ok"] = true, ["host_id"] = "", ["peer_id"] = "peer-box1", ["online"] = true,
+                    ["is_primary"] = false, ["has_relay"] = false,
+                    ["free_cores"] = 1.5, ["free_memory_mb"] = 1024, ["free_disk_mb"] = 4096,
+                    ["used_ports"] = new JsonArray(1714),
+                }, []);
+            }
+            return new MeshReply(true, null, new JsonObject {
+                ["ok"] = true, ["host_id"] = "spoofed-id", ["peer_id"] = peer, ["online"] = true,
+                ["is_primary"] = true, ["has_relay"] = true,
+                ["free_cores"] = 8.0, ["free_memory_mb"] = 8192, ["free_disk_mb"] = 51200,
+                ["used_ports"] = new JsonArray(1720),
+            }, []);
+        }));
+        var fetched = await LocalMesh.FetchHostMetricsAsync(multiControl, fetchedClient);
+        var fetchedBox1 = fetched.Single(h => h.HostId == "box1");
+        var fetchedBox2 = fetched.Single(h => h.HostId == "box2");
+        Require(fetchedBox1 is { Online: true, IsPrimary: true, HasRelay: true, FreeCores: 1.5 }
+            && fetchedBox2 is { Online: true, IsPrimary: false, HasRelay: false, FreeCores: 8.0 },
+            "FetchHostMetricsAsync uses topology host ids and relay/primary roles");
+        var fetchedPreview = LocalMesh.FormatPlacementPreview(multiControl, fetched, DateTimeOffset.UtcNow, livePlayers);
+        Require(fetchedPreview.Any(l => l.StartsWith("mainland: benefits (box1 -> box2)") && l.Contains("operator approval required")),
+            "FetchHostMetricsAsync feeds FormatPlacementPreview: " + string.Join(" | ", fetchedPreview));
+        var failingClient = new MeshControlClient(new InlineMeshClient((_, _) => throw new IOException("node offline")));
+        var fallbackAfterError = await LocalMesh.FetchHostMetricsAsync(multiControl, failingClient);
+        Require(fallbackAfterError.Count == 2 && fallbackAfterError.All(h => !h.Online && h.FreeCores == null),
+            "FetchHostMetricsAsync catches IO errors and falls back to offline stubs");
         var missingClient = LocalMesh.ControlClient(Path.Combine(dir, "missing-ipc"));
         Require(missingClient.Client == null && missingClient.Problem != null, "ControlClient missing ipc.json");
 

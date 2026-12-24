@@ -44,14 +44,15 @@ This package depends on `Valgorithms/rigmesh` changes adding R1 (`Node::register
 
 - `bsm.hello` - sanitized node info (`schema: bsm.mesh.v1`, `version: 0.1.0`, `peer_id`, `os_env`, `php_version`, `network_exposed`, optional `network_address` / `tunnel_address`).
 - `bsm.peers` - non-revoked peers from `TrustStore` with granted scopes and saved endpoint metadata.
+- `bsm.metrics` - sanitized local or remote (`peer`) host headroom telemetry (`host_id`, `peer_id`, `online`, `free_cores`, `logical_cores`, `free_memory_mb`, `total_memory_mb`, `free_disk_mb`, `used_ports`, `features`, `os_env`, `provenance`); also registered as an R3 network op requiring `observe`. `free_cores` stays `null` unless genuinely measured by rigmesh so placement fails closed to `unknown`.
 - `bsm.pair.begin` / `bsm.pair.accept` - single-use, TTL-bounded pairing token flow persisting trust and peer endpoints via `PersistentNodeState`.
 - `bsm.revoke` - revokes a peer, persists trust, and closes any tunnels targeting that peer.
 - `bsm.estop` - calls `Node::panicKill()`, closes all tunnels, and clears/fails pending `bsm.next` and `bsm.invoke` queues.
 - `bsm.next` / `bsm.reply` - long-poll queue for the launcher's `MeshActionWorker`.
 - `bsm.invoke` - outbound IPC forwarding via `TcpTransportClient` and inbound R3 network op (`Node::registerNetworkOp('bsm.invoke', ...)`) enforcing `MeshActionPolicy` verb-to-scope checks and forbidden-flag rejection.
-- `bsm.tunnels` - lists or reconciles (`action: "sync"`) loopback-only `TunnelClient` forwards (`game`, `transfer`, `doorman`, ports `1024..65535`).
+- `bsm.tunnels` - lists or reconciles (`action: "sync"`) loopback-only `TunnelClient` forwards (`game`, `transfer`, `doorman`, `relay_control`, ports `1024..65535`).
 
-Built-in rigmesh operations (`status`, `inventory`, `doctor`, `shutdown`) remain available over the same authenticated loopback connection.
+Built-in rigmesh operations (`status`, `inventory`, `metrics`, `doctor`, `shutdown`) remain available over the same authenticated loopback connection.
 
 ## Security notes
 

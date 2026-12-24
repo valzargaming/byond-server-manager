@@ -57,6 +57,67 @@ public static class LocalMesh {
         }).ToList();
     }
 
+    public static async Task<IReadOnlyList<MeshHostMetrics>> FetchHostMetricsAsync(
+            HostControl? control,
+            MeshControlClient? client,
+            CancellationToken ct = default) {
+        if (control?.Group is not { } group) return [];
+        MeshGroupTopology topology;
+        try {
+            topology = MeshConfig.ReadGroupFile(group.Config);
+        } catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException) {
+            return [];
+        }
+        return await FetchHostMetricsAsync(topology, client, ct);
+    }
+
+    public static async Task<IReadOnlyList<MeshHostMetrics>> FetchHostMetricsAsync(
+            MeshGroupTopology topology,
+            MeshControlClient? client,
+            CancellationToken ct = default) {
+        if (!topology.IsMultiHost) return [];
+        var results = new List<MeshHostMetrics>();
+        foreach (var host in topology.Hosts.Values.OrderBy(h => h.HostId, StringComparer.Ordinal)) {
+            var hasRelay = host.Roles.Contains("relay") || host.Primary;
+            var fallback = new MeshHostMetrics(
+                host.HostId,
+                Online: false,
+                IsPrimary: host.Primary,
+                HasRelay: hasRelay,
+                FreeCores: null,
+                FreeMemoryMb: null,
+                FreeDiskMb: null,
+                UsedPorts: new HashSet<int>());
+            if (client == null) {
+                results.Add(fallback);
+                continue;
+            }
+            var isLocal = topology.LocalHostId != null
+                && string.Equals(host.HostId, topology.LocalHostId, StringComparison.Ordinal);
+            if (!isLocal && string.IsNullOrEmpty(host.PeerId)) {
+                results.Add(fallback);
+                continue;
+            }
+            try {
+                var res = await client.Metrics(isLocal ? null : host.PeerId, ct);
+                if (res.Ok && res.Value is { } m) {
+                    // Topology owns host identity and relay/primary roles so peers cannot spoof them.
+                    results.Add(m with {
+                        HostId = host.HostId,
+                        IsPrimary = host.Primary,
+                        HasRelay = hasRelay,
+                        UsedPorts = new HashSet<int>(m.UsedPorts),
+                    });
+                } else {
+                    results.Add(fallback);
+                }
+            } catch (Exception e) when (e is IOException or TimeoutException or System.Net.Sockets.SocketException or InvalidDataException) {
+                results.Add(fallback);
+            }
+        }
+        return results;
+    }
+
     public static IReadOnlyList<string> FormatPlacementPreview(
             HostControl? control,
             IReadOnlyList<MeshHostMetrics>? metrics = null,
@@ -73,7 +134,7 @@ public static class LocalMesh {
         if (!topology.IsMultiHost || topology.Regions.Count == 0)
             return ["Single-host group: no multi-machine placement proposals."];
 
-        var hostMetrics = metrics ?? topology.Hosts.Values
+        var hostMetrics = metrics is { Count: > 0 } ? metrics : topology.Hosts.Values
             .OrderBy(h => h.HostId, StringComparer.Ordinal)
             .Select(h => new MeshHostMetrics(
                 h.HostId,
