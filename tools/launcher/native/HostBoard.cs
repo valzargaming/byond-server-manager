@@ -513,13 +513,15 @@ public static class HostBoard {
     }
 
     private static JsonDocument? LastObject(string output) {
-        var line = output.Split('\n').Select(text => text.Trim()).LastOrDefault(text => text.StartsWith('{'));
-        if (line == null) return null;
-        try {
-            var document = JsonDocument.Parse(line);
-            if (document.RootElement.ValueKind == JsonValueKind.Object) return document;
-            document.Dispose();
-        } catch (JsonException) { }
+        foreach (var candidate in output.Split('\n').Reverse()) {
+            var line = candidate.Trim();
+            if (!line.StartsWith('{')) continue;
+            try {
+                var document = JsonDocument.Parse(line);
+                if (document.RootElement.ValueKind == JsonValueKind.Object) return document;
+                document.Dispose();
+            } catch (JsonException) { }
+        }
         return null;
     }
 

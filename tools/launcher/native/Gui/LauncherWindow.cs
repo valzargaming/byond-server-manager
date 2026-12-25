@@ -156,6 +156,7 @@ internal sealed partial class LauncherWindow : Form {
     private bool serverBusy, actingServer;
     private int lastBusyRegions;
     private long? seenMaintenanceFinished;
+    private long? inFlightMaintenanceFinished;
     private Func<string>? chosenRegion;
 
     public static int Run(string root, Version version, bool fromDiscord = false) {
@@ -1110,10 +1111,24 @@ internal sealed partial class LauncherWindow : Form {
     // The main world's daily maintenance: once a run ends, the bot is started if it is stopped.
     private void FollowMaintenance(string status) {
         if (HostBoard.MaintenanceFinished(status) is not long finished) return;
+        if (inFlightMaintenanceFinished == finished) return;
         // A run that ended since the last look, or within the last half hour when the window opens.
         if (finished > (seenMaintenanceFinished ?? DateTimeOffset.UtcNow.AddMinutes(-30).ToUnixTimeSeconds()))
-            _ = StartBotAfterMaintenance();
-        seenMaintenanceFinished = finished;
+            _ = HandleMaintenanceFinished(finished);
+        else
+            seenMaintenanceFinished = finished;
+    }
+
+    private async Task HandleMaintenanceFinished(long finished) {
+        inFlightMaintenanceFinished = finished;
+        try {
+            await StartBotAfterMaintenance();
+            seenMaintenanceFinished = finished;
+        } catch (Exception e) when (e is IOException or InvalidOperationException or Win32Exception) {
+            HostLine("Could not start Civilizationbot after maintenance: " + e.Message);
+        } finally {
+            if (inFlightMaintenanceFinished == finished) inFlightMaintenanceFinished = null;
+        }
     }
 
     // Reads which groups this host runs, starts a manager for each and fills the picker, which shows only when
