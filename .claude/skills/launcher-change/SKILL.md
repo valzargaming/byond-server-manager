@@ -9,8 +9,8 @@ description: Change the Civ13 launcher or server-management library safely - whe
 
 | Path | What |
 | --- | --- |
-| `tools/launcher/native/` | Windows launcher (C#, .NET 8): `Program.cs`, `LocalHosting.cs` (host.json), `HostSettings.cs` (group configs), `LocalMesh.cs`, `MeshWanPanelBridge.cs`, `LocalTranslator.cs`, `Updater.cs`, `Gui/`, `ViewRender/`, `WebPanel/` |
-| `tools/launcher/native/tests/` | Launcher tests (`LocalMeshTests.cs`, `ViewRenderTests.cs`) and `test_release.py` |
+| `tools/launcher/native/` | Windows launcher (C#, .NET 8): `Program.cs`, `LocalHosting.cs` (host.json), `HostSettings.cs` (group configs), `HostBoard.cs` (region board and `BoardAdvice`), `ManagerWiring.cs`, `LocalMesh.cs`, `MeshCommand.cs`, `MeshServeCommand.cs`, `MeshWanPanelBridge.cs`, `LocalTranslator.cs`, `Updater.cs`, `Gui/`, `ViewRender/`, `WebPanel/` |
+| `tools/launcher/native/tests/` | Launcher tests (`LocalMeshTests.cs`, `ViewRenderTests.cs`, `WebPanelTests.cs`, `ManagerWiringTests.cs`), `SocialContracts/`, and `test_release.py` |
 | `tools/server-management/` | Manager library (`Core`, `Manager`, `Mesh`), `Manager.Tests`, `Mesh.Tests`, transfer contract docs |
 | `tools/mesh-node/` | Optional PHP `^8.6` Rigmesh sidecar (`bin/bsm-mesh`, `src/MeshApp.php`, `tests/MeshAppTest.php`, `composer.json`) |
 | `tools/byond/version.json` | BYOND pin embedded in the launcher (copy of Civ13's) |
@@ -56,18 +56,25 @@ description: Change the Civ13 launcher or server-management library safely - whe
 
 Install the .NET 8 SDK (in a Linux cloud session:
 `curl -fsSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 8.0 --install-dir /tmp/dotnet`).
+On Ubuntu 24.04 Linux, pass `-p:UseAppHost=false` to `dotnet restore` and
+`dotnet run` so .NET does not try to emit a native apphost binary when running
+offline test projects.
 
 | Touched | Run |
 | --- | --- |
 | Anything | `git ls-files -z '*.json' \| xargs -0 -r -n1 python3 -m json.tool --no-ensure-ascii > /dev/null` and the Python syntax check from `repository-checks.yml` |
-| Manager library | `dotnet run --project tools/server-management/Manager.Tests` |
-| Mesh library | `dotnet restore tools/server-management/Mesh.Tests/Mesh.Tests.csproj --configfile tools/server-management/NuGet.Config -p:NuGetAudit=false --disable-parallel` and `dotnet run --project tools/server-management/Mesh.Tests/Mesh.Tests.csproj --no-restore --configuration Release --disable-build-servers -p:UseSharedCompilation=false` |
+| Manager library | `dotnet run --project tools/server-management/Manager.Tests -p:UseAppHost=false` |
+| Mesh library | `dotnet restore tools/server-management/Mesh.Tests/Mesh.Tests.csproj --configfile tools/server-management/NuGet.Config -p:NuGetAudit=false --disable-parallel -p:UseAppHost=false` and `dotnet run --project tools/server-management/Mesh.Tests/Mesh.Tests.csproj --no-restore --configuration Release --disable-build-servers -p:UseSharedCompilation=false -p:UseAppHost=false` |
 | Mesh node (PHP 8.6) | `for f in tools/mesh-node/bin/bsm-mesh tools/mesh-node/src/MeshApp.php tools/mesh-node/tests/MeshAppTest.php; do php -l "$f" \|\| exit 1; done`, plus `composer --working-dir=tools/mesh-node test` and `php tools/mesh-node/bin/bsm-mesh doctor` after `composer install` |
 | Mesh E2E (C# to PHP) | Run `Mesh.Tests` with `MESH_E2E_STATE` pointing at a running `bsm-mesh serve --state <dir>` process and `MESH_E2E_SHUTDOWN=1` (see `bsm-mesh-node` and `.github/workflows/mesh-node.yml`) |
 | BYOND pin | `python3 -m unittest tools/byond/test_check_pin.py` and `python3 tools/byond/check_pin.py --servers --base origin/main` |
 | Release script | `python3 -m unittest discover -s tools/launcher/native/tests -p test_release.py -v` |
-| Launcher (Windows) | `./tools/launcher/native/Build.ps1 -Dotnet <dotnet> -Python <python>`, then `dotnet run --project tools/launcher/native/tests/Launcher.Tests.csproj -- tools/launcher/native/publish/Civ13.exe <version>` |
+| Launcher and SocialContracts (Windows-only) | `./tools/launcher/native/Build.ps1 -Dotnet <dotnet> -Python <python>`, then `dotnet run --project tools/launcher/native/tests/Launcher.Tests.csproj -- tools/launcher/native/publish/Civ13.exe <version>` and `SocialContracts` via the `Native Windows launcher` workflow |
 
-The Windows-only steps run in the `Native Windows launcher` workflow when you
-cannot run them; say so in the PR. A green build is not a check of the live
-host: note what was not tried on a real host.
+Test matrix split: `Contracts`, `Manager.Tests`, `ManagerLogTests`, `Mesh.Tests`,
+`ManagementPresentation`, `CompositionTests`, `FileReaderTests`, and
+`RegistrationTests` run cross-platform (pass `-p:UseAppHost=false` on Linux).
+`SocialContracts` and `Launcher.Tests` are Windows-only and run in the
+`Native Windows launcher` workflow (`windows-latest`); note when you could not
+run them locally. A green build is not a check of the live host: note what was
+not tried on a real host.

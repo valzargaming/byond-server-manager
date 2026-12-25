@@ -46,6 +46,7 @@ final class MeshApp
     private const string DEFAULT_SAVESTREAM_MARKER = 'save_complete.txt';
     private const int STORAGE_CHUNK_SIZE = 65536;
     private const int MAX_QUEUED_ACTIONS = 1024;
+    private const int MAX_INVOKE_TIMEOUT_MS = 1_800_000;
     private const int MAX_QUEUED_BUILDS = 256;
     private const int MAX_BUILD_LOG_LINES = 200;
     private const int DEFAULT_BUILD_LOG_LIMIT = 50;
@@ -107,9 +108,9 @@ final class MeshApp
     private array $queuedBuildJobs = [];
     /** @var list<array{deferred: Deferred<Frame>, timer: TimerInterface}> */
     private array $waiters = [];
-    /** @var array<string, array{deferred: Deferred<Frame>, timer: TimerInterface, is_status?: bool}> */
+    /** @var array<string, array{deferred: Deferred<Frame>, timer: TimerInterface, peer_id?: string, is_status?: bool}> */
     private array $pendingInvokes = [];
-    /** @var array<string, true> */
+    /** @var array<string, string> */
     private array $queuedActions = [];
     /** @var list<array<string, mixed>> */
     private array $cachedPanelRegions = [];
@@ -797,6 +798,9 @@ final class MeshApp
             $this->node->identity->peerId,
             [CapabilityScope::Lifecycle->value],
         );
+        if ($requestId === null) {
+            return resolve(new Frame(['error' => 'action queue is full']));
+        }
 
         return resolve(new Frame([
             'ok' => true,
@@ -829,6 +833,9 @@ final class MeshApp
 
         $granted = array_values(array_map(static fn (CapabilityScope $s): string => $s->value, $peer->grantedScopes));
         $requestId = $this->enqueuePanelAction($validated, $frame, $remotePeerId, $granted);
+        if ($requestId === null) {
+            return new Frame(['error' => 'action queue is full']);
+        }
 
         return new Frame([
             'ok' => true,
@@ -881,15 +888,17 @@ final class MeshApp
      * @param array{region_id: string, action: string, verb: string, args: list<string>} $validated
      * @param list<string> $grantedScopes
      */
-    private function enqueuePanelAction(array $validated, Frame $frame, string $sourcePeerId, array $grantedScopes): string
+    private function enqueuePanelAction(array $validated, Frame $frame, string $sourcePeerId, array $grantedScopes): ?string
     {
-        $requestId = is_string($frame->header['request_id'] ?? null)
-            && preg_match(self::REQUEST_ID_PATTERN, $frame->header['request_id']) === 1
-            ? $frame->header['request_id']
-            : 'pnl-' . bin2hex(random_bytes(8));
+        if ($this->waiters === [] && count($this->queue) >= self::MAX_QUEUED_ACTIONS) {
+            return null;
+        }
+
+        // Always generate request IDs server-side to prevent cross-peer collision or hijack.
+        $requestId = 'pnl-' . bin2hex(random_bytes(8));
 
         $timeoutMs = is_int($frame->header['timeout_ms'] ?? null)
-            ? max(1000, min(300_000, $frame->header['timeout_ms']))
+            ? max(1000, min(self::MAX_INVOKE_TIMEOUT_MS, $frame->header['timeout_ms']))
             : 30_000;
 
         $item = [
@@ -912,7 +921,7 @@ final class MeshApp
         if (count($this->queuedActions) >= self::MAX_QUEUED_ACTIONS) {
             array_shift($this->queuedActions);
         }
-        $this->queuedActions[$requestId] = true;
+        $this->queuedActions[$requestId] = $sourcePeerId;
 
         if ($this->waiters !== []) {
             $waiter = array_shift($this->waiters);
@@ -1113,7 +1122,8 @@ final class MeshApp
             return $reply;
         }
 
-        if (is_link($this->storageRoot)) {
+        $trimmedStorageRoot = rtrim($this->storageRoot, "/\\");
+        if ($trimmedStorageRoot !== '' && is_link($trimmedStorageRoot)) {
             return ['error' => 'symlinks are not allowed in storage sync path'];
         }
         $realRoot = realpath($this->storageRoot);
@@ -1341,6 +1351,12 @@ final class MeshApp
             ]))->then(
                 function (Frame $reply) use ($peerId): Frame {
                     $this->lastSeen[$peerId] = time();
+                    if (($reply->header['ok'] ?? true) === false && !isset($reply->header['error']) && is_string($reply->header['error_summary'] ?? null)) {
+                        $header = $reply->header;
+                        $header['error'] = $header['error_summary'];
+
+                        return new Frame($header, $reply->payload);
+                    }
 
                     return $reply;
                 },
@@ -1375,7 +1391,14 @@ final class MeshApp
             return new Frame(['error' => $e->getMessage()]);
         }
 
-        return new Frame($this->executeBuildDelegate($validated, $remotePeerId));
+        $result = $this->executeBuildDelegate($validated, $remotePeerId);
+        if (($result['ok'] ?? true) === false && isset($result['job_id']) && isset($result['error'])) {
+            // TcpTransportClient rejects frames containing 'error' and would drop job_id.
+            $result['error_summary'] ??= self::sanitizeBuildError((string) $result['error']) ?? (string) $result['error'];
+            unset($result['error']);
+        }
+
+        return new Frame($result);
     }
 
     /**
@@ -1427,6 +1450,7 @@ final class MeshApp
                 ]);
             } catch (Throwable $e) {
                 $err = PrivacySanitizer::sanitizeString($e->getMessage());
+                $errorSummary = self::sanitizeBuildError($err);
                 $this->recordBuildJob(
                     jobId: $jobId,
                     project: $validated['project'],
@@ -1443,10 +1467,11 @@ final class MeshApp
                     'job_id' => $jobId,
                     'project' => $validated['project'],
                     'target' => $validated['target'],
-                    'status' => 'queued',
+                    'status' => 'failed',
                     'artifacts_scope' => 'builds',
                     'provenance' => 'untested',
                     'error' => $err,
+                    'error_summary' => $errorSummary ?? $err,
                 ];
             }
             if (!is_array($raw)) {
@@ -1456,9 +1481,14 @@ final class MeshApp
             if (!is_string($returnedJobId) || $returnedJobId === '.' || str_contains($returnedJobId, '..') || preg_match(self::JOB_ID_PATTERN, $returnedJobId) !== 1) {
                 $returnedJobId = $jobId;
             }
-            $status = $raw['status'] ?? (($raw['ok'] ?? false) ? 'completed' : 'queued');
-            if ($status !== 'queued' && $status !== 'completed') {
-                $status = ($raw['ok'] ?? false) ? 'completed' : 'queued';
+            $ok = (bool) ($raw['ok'] ?? false);
+            if (!$ok) {
+                $status = 'failed';
+            } else {
+                $status = $raw['status'] ?? 'completed';
+                if ($status !== 'queued' && $status !== 'completed') {
+                    $status = 'completed';
+                }
             }
             $provenance = is_string($raw['provenance'] ?? null) && in_array($raw['provenance'], self::ALLOWED_PROVENANCES, true)
                 ? $raw['provenance']
@@ -1466,7 +1496,6 @@ final class MeshApp
             $errorSummary = is_string($raw['error'] ?? null) && $raw['error'] !== ''
                 ? self::sanitizeBuildError($raw['error'])
                 : null;
-            $ok = (bool) ($raw['ok'] ?? false);
             $jobState = $ok
                 ? ($status === 'completed' ? 'succeeded' : 'queued')
                 : 'failed';
@@ -1488,16 +1517,20 @@ final class MeshApp
                         ? 'Build failed: ' . ($errorSummary ?? 'handler returned failure')
                         : "Queued build: {$validated['project']} ({$validated['target']})");
             }
-            $this->recordBuildJob(
-                jobId: $returnedJobId,
-                project: $validated['project'],
-                target: $validated['target'],
-                sourcePeerId: $sourcePeerId,
-                state: $jobState,
-                provenance: $provenance,
-                errorSummary: $errorSummary,
-                logs: $logs,
-            );
+            try {
+                $this->recordBuildJob(
+                    jobId: $returnedJobId,
+                    project: $validated['project'],
+                    target: $validated['target'],
+                    sourcePeerId: $sourcePeerId,
+                    state: $jobState,
+                    provenance: $provenance,
+                    errorSummary: $errorSummary,
+                    logs: $logs,
+                );
+            } catch (InvalidArgumentException $e) {
+                return ['ok' => false, 'error' => $e->getMessage()];
+            }
             $result = [
                 'ok' => $ok,
                 'job_id' => $returnedJobId,
@@ -1509,6 +1542,7 @@ final class MeshApp
             ];
             if ($errorSummary !== null) {
                 $result['error'] = $errorSummary;
+                $result['error_summary'] = $errorSummary;
             }
 
             return $result;
@@ -1758,6 +1792,9 @@ final class MeshApp
 
         $manager = $this->resolveJobManager();
         if ($manager !== null) {
+            if ($manager->status($jobId) !== null) {
+                throw new InvalidArgumentException('build job_id already exists');
+            }
             $workloadId = substr("bsm.build:{$project}:{$target}", 0, 128);
             $manager->submit(
                 workloadId: $workloadId,
@@ -1788,6 +1825,9 @@ final class MeshApp
             return;
         }
 
+        if (isset($this->queuedBuildJobs[$jobId])) {
+            throw new InvalidArgumentException('build job_id already exists');
+        }
         $this->pruneQueuedBuildJobs();
         $dropped = 0;
         if (count($cleanLogs) > self::MAX_BUILD_LOG_LINES) {
@@ -2412,6 +2452,7 @@ final class MeshApp
         if (isset($this->pendingOffers[$norm])) {
             $offer = $this->pendingOffers[$norm];
             unset($this->pendingOffers[$norm]);
+            $this->consumedTokens[$norm] = true;
             if (!$offer['token']->verifyAndConsume($rawToken)) {
                 return new Frame(['error' => 'pairing token expired or invalid']);
             }
@@ -2470,6 +2511,39 @@ final class MeshApp
         $this->state?->saveTrustStore($this->node->trustStore);
         unset($this->lastSeen[$peerId]);
 
+        $remainingQueue = [];
+        foreach ($this->queue as $item) {
+            if (($item['peer_id'] ?? null) === $peerId) {
+                $itemReqId = $item['request_id'] ?? null;
+                if (is_string($itemReqId)) {
+                    unset($this->queuedActions[$itemReqId]);
+                }
+                continue;
+            }
+            $remainingQueue[] = $item;
+        }
+        $this->queue = $remainingQueue;
+
+        foreach (array_keys($this->queuedActions) as $reqId) {
+            if ($this->queuedActions[$reqId] === $peerId) {
+                unset($this->queuedActions[$reqId]);
+            }
+        }
+
+        foreach (array_keys($this->pendingInvokes) as $reqId) {
+            if (($this->pendingInvokes[$reqId]['peer_id'] ?? null) === $peerId) {
+                $pending = $this->pendingInvokes[$reqId];
+                unset($this->pendingInvokes[$reqId]);
+                $this->node->loop->cancelTimer($pending['timer']);
+                $pending['deferred']->resolve(new Frame([
+                    'ok' => false,
+                    'exit' => -1,
+                    'timed_out' => false,
+                    'error' => 'peer revoked',
+                ]));
+            }
+        }
+
         foreach (array_keys($this->tunnelSpecs) as $key) {
             if ($this->tunnelSpecs[$key]['peer_id'] === $peerId) {
                 $fwdId = $this->tunnelSpecs[$key]['forward_id'];
@@ -2512,7 +2586,8 @@ final class MeshApp
             return resolve(new Frame(['ok' => true, 'request' => $item]));
         }
 
-        $timeoutMs = $request->header['timeout_ms'] ?? 25_000;
+        // Accept timeout_ms (canonical) with wait_ms fallback for rolling upgrades.
+        $timeoutMs = $request->header['timeout_ms'] ?? $request->header['wait_ms'] ?? 25_000;
         if (!is_int($timeoutMs)) {
             return resolve(new Frame(['error' => 'timeout_ms must be an integer']));
         }
@@ -2604,7 +2679,7 @@ final class MeshApp
         }
 
         $timeoutMs = is_int($request->header['timeout_ms'] ?? null)
-            ? max(1000, min(300_000, $request->header['timeout_ms']))
+            ? max(1000, min(self::MAX_INVOKE_TIMEOUT_MS, $request->header['timeout_ms']))
             : 30_000;
 
         $wireHeader = [
@@ -2659,12 +2734,20 @@ final class MeshApp
         }
         $this->lastSeen[$remotePeerId] = time();
 
-        $requestId = is_string($frame->header['request_id'] ?? null) && preg_match(self::REQUEST_ID_PATTERN, $frame->header['request_id']) === 1
-            ? $frame->header['request_id']
-            : 'req-' . bin2hex(random_bytes(8));
+        if ($this->waiters === [] && count($this->queue) >= self::MAX_QUEUED_ACTIONS) {
+            return resolve(new Frame([
+                'ok' => false,
+                'exit' => -1,
+                'timed_out' => false,
+                'error' => 'action queue is full',
+            ]));
+        }
+
+        // Always generate request IDs server-side to prevent cross-peer collision or hijack.
+        $requestId = 'req-' . bin2hex(random_bytes(8));
 
         $timeoutMs = is_int($frame->header['timeout_ms'] ?? null)
-            ? max(1000, min(300_000, $frame->header['timeout_ms']))
+            ? max(1000, min(self::MAX_INVOKE_TIMEOUT_MS, $frame->header['timeout_ms']))
             : 30_000;
 
         $item = [
@@ -2698,7 +2781,12 @@ final class MeshApp
             ]));
         });
         $isStatus = $item['script'] === 'shard_group' && (($item['args'][0] ?? null) === 'status');
-        $this->pendingInvokes[$requestId] = ['deferred' => $deferred, 'timer' => $timer, 'is_status' => $isStatus];
+        $this->pendingInvokes[$requestId] = [
+            'deferred' => $deferred,
+            'timer' => $timer,
+            'peer_id' => $remotePeerId,
+            'is_status' => $isStatus,
+        ];
 
         if ($this->waiters !== []) {
             $waiter = array_shift($this->waiters);
@@ -2869,6 +2957,12 @@ final class MeshApp
         $this->queue = [];
         $this->queuedBuildJobs = [];
         $this->queuedActions = [];
+        if ($estop) {
+            foreach (array_keys($this->pendingOffers) as $norm) {
+                $this->consumedTokens[$norm] = true;
+            }
+            $this->pendingOffers = [];
+        }
 
         $waiters = $this->waiters;
         $this->waiters = [];
@@ -2923,10 +3017,7 @@ final class MeshApp
     private function currentEndpoints(): array
     {
         if ($this->state !== null) {
-            $disk = $this->state->loadPeerEndpoints();
-            foreach ($disk as $peerId => $addr) {
-                $this->endpoints[$peerId] = $addr;
-            }
+            $this->endpoints = $this->state->loadPeerEndpoints();
         }
 
         return $this->endpoints;

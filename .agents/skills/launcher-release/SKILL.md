@@ -12,15 +12,19 @@ The maintainer publishes every release; agents prepare it and check it.
    on `main`.
 2. Write release notes for hosts and players: what changed, in plain words,
    and any step a host must take (normally none). Name the merged PRs.
-3. Give the maintainer numbered steps with a prefilled link:
+3. To stage the verified `Civ13.exe` artifact from a successful
+   `native-launcher.yml` run onto an unpublished draft release before
+   publishing, dispatch `.github/workflows/native-launcher-draft.yml` with
+   `source_commit`, `build_run_id`, and `draft_release_id`.
+4. Give the maintainer numbered steps with a prefilled link:
    `https://github.com/valzargaming/byond-server-manager/releases/new?tag=launcher-v<version>&target=<main SHA>&title=Launcher%20<version>`
    and the notes to paste.
-4. Publishing runs `native-launcher-release.yml`, which builds, verifies and
+5. Publishing runs `native-launcher-release.yml`, which builds, verifies and
    uploads `Civ13.exe` and updates `native-launcher-channel.json` on the
    `native-launcher-updates` branch (`native/release.py`). Check the run
    succeeded, then check the feed serves the new version:
    `https://raw.githubusercontent.com/valzargaming/byond-server-manager/native-launcher-updates/native-launcher-channel.json`.
-5. Installed launchers from 1.5.67 read both this feed and Civ13/Civ13's and
+6. Installed launchers from 1.5.67 read both this feed and Civ13/Civ13's and
    install the newer valid release; older ones only read Civ13's
    (MIGRATION.md).
 
