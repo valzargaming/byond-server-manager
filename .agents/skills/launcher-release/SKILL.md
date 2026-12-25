@@ -24,6 +24,11 @@ The maintainer publishes every release; agents prepare it and check it.
    `native-launcher-updates` branch (`native/release.py`). Check the run
    succeeded, then check the feed serves the new version:
    `https://raw.githubusercontent.com/valzargaming/byond-server-manager/native-launcher-updates/native-launcher-channel.json`.
+   If raw CDN cache briefly lags behind the publish commit (~5 min), confirm
+   the branch contents immediately with
+   `gh api repos/valzargaming/byond-server-manager/contents/native-launcher-channel.json?ref=native-launcher-updates`
+   and match `sha256` against the uploaded `Civ13.exe` release asset digest,
+   then re-check the raw URL once cached edges refresh.
 6. Installed launchers from 1.5.67 read both this feed and Civ13/Civ13's and
    install the newer valid release; older ones only read Civ13's
    (MIGRATION.md).
