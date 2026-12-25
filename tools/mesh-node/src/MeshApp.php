@@ -66,6 +66,7 @@ final class MeshApp
     private const string FEATURE_PATTERN = '/^[A-Za-z0-9._-]{1,64}$/D';
     private const string MARKER_NAME_PATTERN = '/^[A-Za-z0-9._-]{1,128}$/D';
     private const string REQUEST_ID_PATTERN = '/^[A-Za-z0-9._-]{1,128}$/D';
+    private const string RECEIPT_ID_PATTERN = '/^[A-Za-z0-9._-]{8,64}$/D';
     private const int MAX_ARGS = 16;
 
     private readonly ?PersistentNodeState $state;
@@ -214,9 +215,11 @@ final class MeshApp
         $node->registerIpcOp('bsm.invoke', $app->invokeIpc(...));
         $node->registerIpcOp('bsm.tunnels', $app->handleTunnels(...));
 
+        $node->registerNetworkOp('bsm.hello', CapabilityScope::Observe, $app->helloNetwork(...));
         $node->registerNetworkOp('bsm.metrics', CapabilityScope::Observe, $app->metricsNetwork(...));
         $node->registerNetworkOp('bsm.panel.snapshot', CapabilityScope::Observe, $app->panelSnapshotNetwork(...));
         $node->registerNetworkOp('bsm.panel.action', CapabilityScope::Lifecycle, $app->panelActionNetwork(...));
+        $node->registerNetworkOp('bsm.estop', CapabilityScope::Lifecycle, $app->estopNetwork(...));
         $node->registerNetworkOp('bsm.storage.sync', CapabilityScope::Control, $app->storageSyncNetwork(...));
         $node->registerNetworkOp('bsm.build.delegate', CapabilityScope::Control, $app->buildDelegateNetwork(...));
         $node->registerNetworkOp('bsm.build.status', CapabilityScope::Observe, $app->buildStatusNetwork(...));
@@ -255,6 +258,25 @@ final class MeshApp
         });
     }
 
+    /**
+     * Inbound R3 network handler for `bsm.hello` (scope: `observe`).
+     *
+     * @return PromiseInterface<Frame>
+     */
+    public function helloNetwork(Frame $frame, string $remotePeerId): PromiseInterface
+    {
+        $peer = $this->node->trustStore->get($remotePeerId);
+        if ($peer === null || $peer->revoked || $peer->isExpired()) {
+            return resolve(new Frame(['error' => 'untrusted peer']));
+        }
+        if (!in_array(CapabilityScope::Observe, $peer->grantedScopes, true)) {
+            return resolve(new Frame(['error' => 'missing observe scope']));
+        }
+        $this->lastSeen[$remotePeerId] = time();
+
+        return $this->hello($frame);
+    }
+
     public function peers(Frame $request): Frame
     {
         $endpoints = $this->currentEndpoints();
@@ -290,7 +312,7 @@ final class MeshApp
      */
     public function metricsIpc(Frame $request): PromiseInterface
     {
-        $peerId = $request->header['peer'] ?? null;
+        $peerId = self::resolveTargetPeer($request->header);
         if ($peerId === null || $peerId === '') {
             return resolve(new Frame(['ok' => true, ...$this->buildMetrics()]));
         }
@@ -476,7 +498,7 @@ final class MeshApp
      */
     public function panelSnapshotIpc(Frame $request): PromiseInterface
     {
-        $peerId = $request->header['peer'] ?? null;
+        $peerId = self::resolveTargetPeer($request->header);
         if ($peerId !== null && $peerId !== '' && $peerId !== $this->node->identity->peerId) {
             if (!is_string($peerId) || preg_match(self::PEER_ID_PATTERN, $peerId) !== 1) {
                 return resolve(new Frame(['error' => 'invalid peer id']));
@@ -635,6 +657,7 @@ final class MeshApp
             $run = strtolower(trim($rawRun));
             if (preg_match('/^[a-z0-9_-]{1,32}$/D', $run) === 1) {
                 $clean['run'] = $run;
+                $clean['state'] = $run;
             }
         }
         $players = $raw['players'] ?? null;
@@ -742,7 +765,7 @@ final class MeshApp
             return resolve(new Frame(['error' => $e->getMessage()]));
         }
 
-        $peerId = $request->header['peer'] ?? null;
+        $peerId = self::resolveTargetPeer($request->header);
         if ($peerId !== null && $peerId !== '' && $peerId !== $this->node->identity->peerId) {
             if (!is_string($peerId) || preg_match(self::PEER_ID_PATTERN, $peerId) !== 1) {
                 return resolve(new Frame(['error' => 'invalid peer id']));
@@ -765,7 +788,7 @@ final class MeshApp
             ];
             if (($request->header['confirmed'] ?? false) === true) {
                 $wireHeader['confirmed'] = true;
-                if (is_string($request->header['receipt_id'] ?? null) && preg_match(self::REQUEST_ID_PATTERN, $request->header['receipt_id']) === 1) {
+                if (is_string($request->header['receipt_id'] ?? null) && preg_match(self::RECEIPT_ID_PATTERN, $request->header['receipt_id']) === 1) {
                     $wireHeader['receipt_id'] = $request->header['receipt_id'];
                 }
             }
@@ -914,7 +937,7 @@ final class MeshApp
             'confirmed' => ($frame->header['confirmed'] ?? false) === true,
             'timeout_ms' => $timeoutMs,
         ];
-        if (is_string($frame->header['receipt_id'] ?? null) && preg_match(self::REQUEST_ID_PATTERN, $frame->header['receipt_id']) === 1) {
+        if (is_string($frame->header['receipt_id'] ?? null) && preg_match(self::RECEIPT_ID_PATTERN, $frame->header['receipt_id']) === 1) {
             $item['receipt_id'] = $frame->header['receipt_id'];
         }
 
@@ -1317,7 +1340,7 @@ final class MeshApp
             return resolve(new Frame(['error' => $e->getMessage()]));
         }
 
-        $peerId = $request->header['peer'] ?? null;
+        $peerId = self::resolveTargetPeer($request->header);
         if ($peerId !== null && $peerId !== '' && $peerId !== $this->node->identity->peerId) {
             if (!is_string($peerId) || preg_match(self::PEER_ID_PATTERN, $peerId) !== 1 || str_contains($peerId, '..')) {
                 return resolve(new Frame(['error' => 'invalid peer id']));
@@ -1583,7 +1606,7 @@ final class MeshApp
             return resolve(new Frame(['ok' => false, 'error' => $e->getMessage()]));
         }
 
-        $peerId = $request->header['peer'] ?? null;
+        $peerId = self::resolveTargetPeer($request->header);
         if ($peerId !== null && $peerId !== '' && $peerId !== $this->node->identity->peerId) {
             return $this->forwardBuildPeerRequest($peerId, [
                 'op' => 'bsm.build.status',
@@ -1631,7 +1654,7 @@ final class MeshApp
             return resolve(new Frame(['ok' => false, 'error' => $e->getMessage()]));
         }
 
-        $peerId = $request->header['peer'] ?? null;
+        $peerId = self::resolveTargetPeer($request->header);
         if ($peerId !== null && $peerId !== '' && $peerId !== $this->node->identity->peerId) {
             return $this->forwardBuildPeerRequest($peerId, [
                 'op' => 'bsm.build.logs',
@@ -1680,7 +1703,7 @@ final class MeshApp
             return resolve(new Frame(['ok' => false, 'error' => $e->getMessage()]));
         }
 
-        $peerId = $request->header['peer'] ?? null;
+        $peerId = self::resolveTargetPeer($request->header);
         if ($peerId !== null && $peerId !== '' && $peerId !== $this->node->identity->peerId) {
             return $this->forwardBuildPeerRequest($peerId, [
                 'op' => 'bsm.build.cancel',
@@ -2117,7 +2140,7 @@ final class MeshApp
             ? max(1000, min(300_000, $request->header['timeout_ms']))
             : 15_000;
 
-        $explicitPeer = $request->header['peer'] ?? null;
+        $explicitPeer = self::resolveTargetPeer($request->header);
         if ($explicitPeer !== null && $explicitPeer !== '') {
             if (!is_string($explicitPeer) || preg_match(self::PEER_ID_PATTERN, $explicitPeer) !== 1 || str_contains($explicitPeer, '..')) {
                 return resolve(new Frame(['error' => 'invalid peer id']));
@@ -2576,6 +2599,29 @@ final class MeshApp
     }
 
     /**
+     * Inbound R3 network handler for `bsm.estop` (scope: `lifecycle`).
+     * Requires strict confirmation (`confirmed: true`) and a valid `receipt_id` matching MeshActionPolicy.ReceiptId.
+     */
+    public function estopNetwork(Frame $frame, string $remotePeerId): Frame
+    {
+        $peer = $this->node->trustStore->get($remotePeerId);
+        if ($peer === null || $peer->revoked || $peer->isExpired()) {
+            return new Frame(['error' => 'untrusted peer']);
+        }
+        if (!in_array(CapabilityScope::Lifecycle, $peer->grantedScopes, true)) {
+            return new Frame(['error' => 'missing lifecycle scope']);
+        }
+        $confirmed = ($frame->header['confirmed'] ?? false) === true;
+        $receiptId = $frame->header['receipt_id'] ?? null;
+        if (!$confirmed || !is_string($receiptId) || preg_match(self::RECEIPT_ID_PATTERN, $receiptId) !== 1) {
+            return new Frame(['error' => 'bsm.estop requires confirmed: true and a valid receipt_id']);
+        }
+        $this->lastSeen[$remotePeerId] = time();
+
+        return $this->estop($frame);
+    }
+
+    /**
      * @return PromiseInterface<Frame>
      */
     public function next(Frame $request): PromiseInterface
@@ -2659,7 +2705,7 @@ final class MeshApp
      */
     public function invokeIpc(Frame $request): PromiseInterface
     {
-        $peerId = $request->header['peer'] ?? null;
+        $peerId = self::resolveTargetPeer($request->header);
         if (!is_string($peerId) || preg_match(self::PEER_ID_PATTERN, $peerId) !== 1) {
             return resolve(new Frame(['error' => 'invalid peer id']));
         }
@@ -2986,6 +3032,21 @@ final class MeshApp
                 'error' => $reason,
             ]));
         }
+    }
+
+    /**
+     * Resolve target peer for IPC forwarding, accepting canonical `peer` with `peer_id` fallback.
+     *
+     * @param array<string, mixed> $header
+     */
+    private static function resolveTargetPeer(array $header): mixed
+    {
+        $peer = $header['peer'] ?? null;
+        if ($peer !== null && $peer !== '') {
+            return $peer;
+        }
+
+        return $header['peer_id'] ?? null;
     }
 
     /**

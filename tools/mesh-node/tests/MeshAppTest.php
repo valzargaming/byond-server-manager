@@ -24,6 +24,7 @@ use Valgorithms\Rigmesh\Security\SharePolicy;
 use Valgorithms\Rigmesh\Security\TrustStore;
 use Valgorithms\Rigmesh\Service\IpcService;
 use Valgorithms\Rigmesh\Transport\LinkInfo;
+use Valgorithms\Rigmesh\Transport\TcpTransportClient;
 use Valgorithms\Rigmesh\Transport\TransportInterface;
 use Valzargaming\BsmMesh\MeshApp;
 
@@ -595,6 +596,7 @@ final class MeshAppTest extends TestCase
         $region = $snap->header['regions'][0];
         self::assertSame('ocean', $region['id']);
         self::assertSame('awake', $region['run']);
+        self::assertSame('awake', $region['state']);
         self::assertSame(3, $region['players']);
         self::assertSame(1, $region['problems_count']);
         self::assertArrayNotHasKey('path', $region);
@@ -690,6 +692,7 @@ final class MeshAppTest extends TestCase
         $afterInvoke = $appC->panelSnapshotNetwork(new Frame(['op' => 'bsm.panel.snapshot']), $idA->peerId);
         self::assertSame('desert', $afterInvoke->header['regions'][0]['id']);
         self::assertSame('asleep', $afterInvoke->header['regions'][0]['run']);
+        self::assertSame('asleep', $afterInvoke->header['regions'][0]['state']);
         self::assertArrayNotHasKey('secret', $afterInvoke->header['regions'][0]);
 
         $nodeA->stop();
@@ -1534,6 +1537,322 @@ final class MeshAppTest extends TestCase
 
         $nodeA->stop();
         $nodeB->stop();
+    }
+
+    public function testNetworkHelloAndEstopAuthAndConfirmation(): void
+    {
+        $loop = Loop::get();
+        $stateA = $this->tempDir();
+        $stateB = $this->tempDir();
+        $pStateA = new PersistentNodeState($stateA);
+        $pStateB = new PersistentNodeState($stateB);
+        $idA = $pStateA->loadOrCreateIdentity();
+        $idB = $pStateB->loadOrCreateIdentity();
+
+        $trustA = new TrustStore();
+        $trustA->trust($idB->publicKey, 'node-b', [CapabilityScope::Observe, CapabilityScope::Lifecycle]);
+        $trustB = new TrustStore();
+        $trustB->trust($idA->publicKey, 'node-a', [CapabilityScope::Observe]);
+
+        $policy = new SharePolicy(
+            networkEnabled: true,
+            enabledScopes: [CapabilityScope::Observe, CapabilityScope::Lifecycle, CapabilityScope::Control],
+        );
+        $nodeB = new Node(new EnvDoctor([]), new HardwareRegistry([new PhpCpuBackend()]), loop: $loop, identity: $idB, trustStore: $trustB, policy: $policy);
+        $appB = MeshApp::register($nodeB, $pStateB, hostId: 'box2');
+        $netB = $nodeB->startNetworkListener(static fn (Frame $f): Frame => new Frame(['error' => 'unsupported op']), '127.0.0.1:0');
+        $endpointB = 'tcp://' . substr($netB, 6);
+
+        $sendNet = static function (array $header) use ($endpointB, $idA, $trustA, $loop): Frame {
+            $client = new TcpTransportClient($endpointB, $idA, $trustA, 5.0, $loop);
+            $reply = null;
+            $error = null;
+            $timer = $loop->addTimer(5.0, static fn () => $loop->stop());
+            $client->sendFrame(new Frame($header))->then(
+                static function (Frame $r) use (&$reply, $loop): void {
+                    $reply = $r;
+                    $loop->stop();
+                },
+                static function (\Throwable $e) use (&$error, $loop): void {
+                    $error = $e;
+                    $loop->stop();
+                },
+            );
+            $loop->run();
+            $loop->cancelTimer($timer);
+
+            return $reply ?? new Frame(['error' => $error?->getMessage() ?? 'no reply']);
+        };
+
+        // bsm.hello works with observe scope.
+        $hello = $sendNet(['op' => 'bsm.hello']);
+        self::assertTrue($hello->header['ok'] ?? false);
+        self::assertSame(MeshApp::SCHEMA, $hello->header['schema']);
+        self::assertSame(MeshApp::VERSION, $hello->header['version']);
+        self::assertSame($idB->peerId, $hello->header['peer_id']);
+        self::assertSame(PHP_VERSION, $hello->header['php_version']);
+        self::assertTrue($hello->header['network_exposed']);
+
+        // Queue a panel action on nodeB so we can verify rejected estops do NOT clear it.
+        $queued = $appB->panelActionNetwork(new Frame([
+            'op' => 'bsm.panel.action',
+            'region_id' => 'ocean',
+            'action' => 'start',
+        ]), $idA->peerId);
+        self::assertArrayHasKey('error', $queued->header, 'observe-only peer cannot queue panel action');
+
+        // Without lifecycle scope, bsm.estop is refused even when confirmed with a valid receipt_id.
+        $estopNoScope = $sendNet([
+            'op' => 'bsm.estop',
+            'confirmed' => true,
+            'receipt_id' => 'rcpt_12345678',
+            'reason' => 'should fail',
+        ]);
+        self::assertArrayHasKey('error', $estopNoScope->header);
+        self::assertFalse($nodeB->policy->isEmergencyStopped());
+
+        // With lifecycle scope only (no observe), bsm.hello is refused.
+        $trustB->trust($idA->publicKey, 'node-a', [CapabilityScope::Lifecycle]);
+        $helloNoScope = $sendNet(['op' => 'bsm.hello']);
+        self::assertArrayHasKey('error', $helloNoScope->header);
+
+        // Queue an action on nodeB while nodeA holds lifecycle scope.
+        $queued = $appB->panelActionNetwork(new Frame([
+            'op' => 'bsm.panel.action',
+            'region_id' => 'ocean',
+            'action' => 'start',
+        ]), $idA->peerId);
+        self::assertTrue($queued->header['ok'] ?? false);
+
+        // Unconfirmed or malformed receipt_id bsm.estop calls are refused without triggering estop.
+        foreach ([
+            ['op' => 'bsm.estop'],
+            ['op' => 'bsm.estop', 'confirmed' => false, 'receipt_id' => 'rcpt_12345678'],
+            ['op' => 'bsm.estop', 'confirmed' => 'true', 'receipt_id' => 'rcpt_12345678'],
+            ['op' => 'bsm.estop', 'confirmed' => 1, 'receipt_id' => 'rcpt_12345678'],
+            ['op' => 'bsm.estop', 'confirmed' => true],
+            ['op' => 'bsm.estop', 'confirmed' => true, 'receipt_id' => ''],
+            ['op' => 'bsm.estop', 'confirmed' => true, 'receipt_id' => 'short7'],
+            ['op' => 'bsm.estop', 'confirmed' => true, 'receipt_id' => str_repeat('a', 65)],
+            ['op' => 'bsm.estop', 'confirmed' => true, 'receipt_id' => 'bad id 12'],
+            ['op' => 'bsm.estop', 'confirmed' => true, 'receipt_id' => 'bad/id_12'],
+        ] as $bad) {
+            $res = $sendNet($bad);
+            self::assertArrayHasKey('error', $res->header, 'expected refusal for ' . json_encode($bad));
+            self::assertFalse($nodeB->policy->isEmergencyStopped());
+        }
+
+        // Valid authorized + confirmed bsm.estop succeeds and drains queued actions.
+        $estopOk = $sendNet([
+            'op' => 'bsm.estop',
+            'confirmed' => true,
+            'receipt_id' => 'rcpt_12345678',
+            'reason' => 'android operator stop',
+        ]);
+        self::assertTrue($estopOk->header['ok'] ?? false);
+        self::assertTrue($estopOk->header['emergency_stopped'] ?? false);
+        self::assertSame('android operator stop', $estopOk->header['reason']);
+        self::assertTrue($nodeB->policy->isEmergencyStopped());
+
+        $nextAfter = null;
+        $timer = $loop->addTimer(1.0, static fn () => $loop->stop());
+        $appB->next(new Frame(['op' => 'bsm.next', 'timeout_ms' => 100]))->then(static function (Frame $r) use (&$nextAfter, $loop): void {
+            $nextAfter = $r;
+            $loop->stop();
+        });
+        $loop->run();
+        $loop->cancelTimer($timer);
+        self::assertNull($nextAfter?->header['request'] ?? null, 'estop must clear queued actions');
+
+        // Revoked peer refused on direct network handlers.
+        $trustB->revoke($idA->peerId);
+        $helloRevoked = null;
+        $timer = $loop->addTimer(1.0, static fn () => $loop->stop());
+        $appB->helloNetwork(new Frame(['op' => 'bsm.hello']), $idA->peerId)->then(static function (Frame $r) use (&$helloRevoked, $loop): void {
+            $helloRevoked = $r;
+            $loop->stop();
+        });
+        $loop->run();
+        $loop->cancelTimer($timer);
+        self::assertArrayHasKey('error', $helloRevoked?->header ?? []);
+        self::assertArrayHasKey('error', $appB->estopNetwork(new Frame([
+            'op' => 'bsm.estop',
+            'confirmed' => true,
+            'receipt_id' => 'rcpt_12345678',
+        ]), $idA->peerId)->header);
+
+        $nodeB->stop();
+    }
+
+    public function testPanelDualRunStateAndPeerIdForwardingPrecedence(): void
+    {
+        $loop = Loop::get();
+        $stateA = $this->tempDir();
+        $stateB = $this->tempDir();
+        $stateC = $this->tempDir();
+        $pStateA = new PersistentNodeState($stateA);
+        $pStateB = new PersistentNodeState($stateB);
+        $pStateC = new PersistentNodeState($stateC);
+        $idA = $pStateA->loadOrCreateIdentity();
+        $idB = $pStateB->loadOrCreateIdentity();
+        $idC = $pStateC->loadOrCreateIdentity();
+
+        $trustA = new TrustStore();
+        $trustA->trust($idB->publicKey, 'node-b', [CapabilityScope::Observe, CapabilityScope::Lifecycle]);
+        $trustA->trust($idC->publicKey, 'node-c', [CapabilityScope::Observe, CapabilityScope::Lifecycle]);
+        $trustB = new TrustStore();
+        $trustB->trust($idA->publicKey, 'node-a', [CapabilityScope::Observe, CapabilityScope::Lifecycle]);
+        $trustC = new TrustStore();
+        $trustC->trust($idA->publicKey, 'node-a', [CapabilityScope::Observe, CapabilityScope::Lifecycle]);
+
+        $policy = new SharePolicy(
+            networkEnabled: true,
+            enabledScopes: [CapabilityScope::Observe, CapabilityScope::Lifecycle, CapabilityScope::Control],
+        );
+        $nodeA = new Node(new EnvDoctor([]), new HardwareRegistry([new PhpCpuBackend()]), loop: $loop, identity: $idA, trustStore: $trustA, policy: $policy);
+        $nodeB = new Node(new EnvDoctor([]), new HardwareRegistry([new PhpCpuBackend()]), loop: $loop, identity: $idB, trustStore: $trustB, policy: $policy);
+        $nodeC = new Node(new EnvDoctor([]), new HardwareRegistry([new PhpCpuBackend()]), loop: $loop, identity: $idC, trustStore: $trustC, policy: $policy);
+
+        MeshApp::register($nodeA, $pStateA, hostId: 'box1');
+        $appB = MeshApp::register(
+            $nodeB,
+            $pStateB,
+            hostId: 'box2',
+            panelSnapshotProvider: static fn (): array => [
+                'regions' => [
+                    ['id' => 'ocean', 'run' => 'AWAKE', 'players' => 2],
+                    ['id' => 'desert', 'state' => 'ASLEEP', 'players' => 0],
+                    ['id' => 'arctic', 'run' => 'awake', 'state' => 'stopped', 'players' => 1],
+                ],
+                'provenance' => 'simulated',
+            ],
+        );
+        MeshApp::register(
+            $nodeC,
+            $pStateC,
+            hostId: 'box3',
+            panelSnapshotProvider: static fn (): array => [
+                'regions' => [['id' => 'volcano', 'run' => 'stopped', 'players' => 0]],
+                'provenance' => 'simulated',
+            ],
+        );
+
+        $netB = $nodeB->startNetworkListener(static fn (Frame $f): Frame => new Frame(['error' => 'unsupported']), '127.0.0.1:0');
+        $netC = $nodeC->startNetworkListener(static fn (Frame $f): Frame => new Frame(['error' => 'unsupported']), '127.0.0.1:0');
+        $pStateA->savePeerEndpoint($idB->peerId, substr($netB, 6));
+        $pStateA->savePeerEndpoint($idC->peerId, substr($netC, 6));
+
+        $infoA = (new IpcService($nodeA, $stateA))->start();
+        $tokA = trim((string) file_get_contents($stateA . DIRECTORY_SEPARATOR . 'ipc-token'));
+        $portA = (int) $infoA['port'];
+
+        // Forward with peer_id and confirm both run and state are emitted with run taking precedence.
+        $snapViaPeerId = $this->request($portA, [
+            'op' => 'bsm.panel.snapshot',
+            'token' => $tokA,
+            'peer_id' => $idB->peerId,
+        ]);
+        self::assertTrue($snapViaPeerId->header['ok'] ?? false);
+        self::assertSame('box2', $snapViaPeerId->header['host_id']);
+        $regions = $snapViaPeerId->header['regions'];
+        self::assertSame('awake', $regions[0]['run']);
+        self::assertSame('awake', $regions[0]['state']);
+        self::assertSame('asleep', $regions[1]['run']);
+        self::assertSame('asleep', $regions[1]['state']);
+        self::assertSame('awake', $regions[2]['run']);
+        self::assertSame('awake', $regions[2]['state']);
+
+        // peer takes precedence over peer_id on both metrics and panel snapshot.
+        $snapPrecedence = $this->request($portA, [
+            'op' => 'bsm.panel.snapshot',
+            'token' => $tokA,
+            'peer' => $idB->peerId,
+            'peer_id' => $idC->peerId,
+        ]);
+        self::assertSame('box2', $snapPrecedence->header['host_id']);
+
+        $metricsViaPeerId = $this->request($portA, [
+            'op' => 'bsm.metrics',
+            'token' => $tokA,
+            'peer_id' => $idB->peerId,
+        ]);
+        self::assertSame('box2', $metricsViaPeerId->header['host_id']);
+
+        $metricsPrecedence = $this->request($portA, [
+            'op' => 'bsm.metrics',
+            'token' => $tokA,
+            'peer' => $idB->peerId,
+            'peer_id' => $idC->peerId,
+        ]);
+        self::assertSame('box2', $metricsPrecedence->header['host_id']);
+
+        // Invalid peer must NOT silently fall back to peer_id.
+        $invalidPeerPrecedence = $this->request($portA, [
+            'op' => 'bsm.metrics',
+            'token' => $tokA,
+            'peer' => '../bad',
+            'peer_id' => $idB->peerId,
+        ]);
+        self::assertArrayHasKey('error', $invalidPeerPrecedence->header);
+
+        // Empty peer falls back to peer_id.
+        $emptyPeerFallback = $this->request($portA, [
+            'op' => 'bsm.metrics',
+            'token' => $tokA,
+            'peer' => '',
+            'peer_id' => $idB->peerId,
+        ]);
+        self::assertTrue($emptyPeerFallback->header['ok'] ?? false);
+        self::assertSame('box2', $emptyPeerFallback->header['host_id']);
+
+        // bsm.panel.action forwards via peer_id and enforces RECEIPT_ID_PATTERN on queued receipt_id.
+        $actOk = $this->request($portA, [
+            'op' => 'bsm.panel.action',
+            'token' => $tokA,
+            'peer_id' => $idB->peerId,
+            'region_id' => 'ocean',
+            'action' => 'stop',
+            'confirmed' => true,
+            'receipt_id' => 'rcpt_12345678',
+        ]);
+        self::assertTrue($actOk->header['ok'] ?? false);
+        self::assertTrue($actOk->header['queued'] ?? false);
+
+        $nextOk = null;
+        $timer = $loop->addTimer(1.0, static fn () => $loop->stop());
+        $appB->next(new Frame(['op' => 'bsm.next', 'timeout_ms' => 200]))->then(static function (Frame $r) use (&$nextOk, $loop): void {
+            $nextOk = $r;
+            $loop->stop();
+        });
+        $loop->run();
+        $loop->cancelTimer($timer);
+        self::assertTrue($nextOk?->header['request']['confirmed'] ?? false);
+        self::assertSame('rcpt_12345678', $nextOk?->header['request']['receipt_id'] ?? null);
+
+        $actShortReceipt = $this->request($portA, [
+            'op' => 'bsm.panel.action',
+            'token' => $tokA,
+            'peer_id' => $idB->peerId,
+            'region_id' => 'ocean',
+            'action' => 'stop',
+            'confirmed' => true,
+            'receipt_id' => 'short',
+        ]);
+        self::assertTrue($actShortReceipt->header['ok'] ?? false);
+
+        $nextShort = null;
+        $timer = $loop->addTimer(1.0, static fn () => $loop->stop());
+        $appB->next(new Frame(['op' => 'bsm.next', 'timeout_ms' => 200]))->then(static function (Frame $r) use (&$nextShort, $loop): void {
+            $nextShort = $r;
+            $loop->stop();
+        });
+        $loop->run();
+        $loop->cancelTimer($timer);
+        self::assertArrayNotHasKey('receipt_id', $nextShort?->header['request'] ?? []);
+
+        $nodeA->stop();
+        $nodeB->stop();
+        $nodeC->stop();
     }
 
     private function tempDir(): string
