@@ -5,6 +5,7 @@ on:
     paths:
       - tools/launcher/native/**
       - tools/server-management/Core/**
+      - tools/server-management/Manager/**
       - tools/server-management/Mesh/**
       - tools/byond/version.json
       - tools/php/version.json
@@ -14,6 +15,7 @@ on:
     paths:
       - tools/launcher/native/**
       - tools/server-management/Core/**
+      - tools/server-management/Manager/**
       - tools/server-management/Mesh/**
       - tools/byond/version.json
       - tools/php/version.json

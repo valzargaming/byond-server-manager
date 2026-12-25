@@ -20,6 +20,10 @@ This skill covers BYOND Server Manager's opt-in [rigmesh](https://github.com/Val
 | `tools/server-management/Mesh/MeshPhpInstaller.cs` | Validates and installs the pinned PHP zip embedded from `tools/php/version.json` |
 | `tools/server-management/Mesh/RegionPlacement.cs` | Deterministic multi-host placement advisor (`RegionPlacement`) and move runbook planner (`RegionMovePlanner`) |
 | `tools/launcher/native/LocalMesh.cs` | Sidecar launch/stop, PHP selection, tunnel planning, and live `FetchHostMetricsAsync` wiring |
+| `tools/launcher/native/MeshCommand.cs` | Cross-OS `--mesh` CLI for status, doctor, peers, tunnels, placement, move-plan, pairing (`--public-key`), revoke, and estop |
+| `tools/launcher/native/MeshServeCommand.cs` | Cross-OS `--mesh-serve` worker polling `bsm.next` via `DynamicMeshClient` and enforcing `MeshActionPolicy` |
+| `tools/launcher/native/ManagerWiring.cs` | Wires the launcher's in-process manager loop and `DynamicMeshClient` into `MeshHostRunner` |
+| `tools/launcher/native/HostBoard.cs` | Region board parsing and `BoardAdvice` plain-language next steps and fix buttons |
 | `tools/launcher/native/MeshWanPanelBridge.cs` | WAN operator panel bridge over RM01 without custom CA certs |
 | `tools/launcher/native/Gui/MeshPage.cs` | Mesh tab overview displaying `MeshWanPanelBridge` status, tunnel plan, and placement preview |
 | `tools/launcher/native/LocalTranslator.cs` | Opt-in translation delegation hook (`ai.translate` then `edge.translate`) with local Edge fallback |
@@ -58,8 +62,8 @@ Built-in rigmesh ops (`status`, `inventory`, `metrics`, `doctor`, `shutdown`) re
 
 - `bsm.peers` - lists non-revoked peers from `TrustStore` with granted scopes, `connected` status, optional `last_seen_unix`, and saved endpoint metadata.
 - `bsm.pair.begin` / `bsm.pair.accept` - single-use, TTL-bounded (`30..3600` s, default `300` s) pairing token flow persisting trust and peer endpoints via `PersistentNodeState`.
-- `bsm.revoke` - revokes a peer, persists trust, and closes any tunnels targeting that peer.
-- `bsm.estop` - calls `Node::panicKill()`, closes all tunnels, and clears or fails pending `bsm.next` and `bsm.invoke` queues.
+- `bsm.revoke` - revokes a peer, persists trust, closes any tunnels targeting that peer, and purges pending queued actions and `pendingInvokes` for that peer.
+- `bsm.estop` - calls `Node::panicKill()`, closes all tunnels, marks and clears `pendingOffers`, and clears or fails pending `bsm.next` and `bsm.invoke` queues.
 - `bsm.next` / `bsm.reply` - long-poll queue for the launcher's `MeshActionWorker`.
 - `bsm.invoke` - outbound IPC forwarding via `TcpTransportClient` and inbound R3 network op whose required scope is resolved dynamically by `MeshApp::resolveInvokeScope` (`shard_group`, `gaia_host`, `transfer_agent` only; rejects forbidden flags including `--config`, `--store`, `--peer-store`, `--peer-url`, `--peer-token-file`, `--root`, `--force`, `--skip-countdown`, and `--unsaved`). Inbound R3 uses the peer's granted `TrustStore` scopes.
 - `bsm.tunnels` - lists or reconciles (`action: "sync"`) loopback-only `TunnelClient` forwards (`game`, `transfer`, `doorman`, `relay_control`, bind `127.0.0.1` only, ports `1024..65535`).
@@ -94,6 +98,14 @@ Both hooks are disabled when their delegate is `null` and fall back cleanly to e
   - `ViewRenderer.TryRenderViaMeshAsync` checks `IsValidPng` (PNG magic bytes and size cap) and returns `null` on failure, timeout, or bad PNG bytes so callers fall back to local Node 22 `byond-devtools`.
   - `RenderService` accepts an optional `meshRender` delegate: `Handle` tries `ViewRenderer.TryRenderViaMeshAsync` on `POST /render` before calling `renderer.Render(...)`, and `StartFor` passes `meshRender` into `ViewRenderer` as well.
 
+## Protocol pitfalls
+
+- **`bsm.next` timeout field:** `MeshActionWorker` must send `timeout_ms` (matching `MeshApp.php`). `MeshApp.php` also accepts `wait_ms` as a rolling-upgrade fallback, so keep both in mind during cross-version checks.
+- **`bsm.pair.accept` key and token consumption:** `bsm.pair.accept` requires `public_key_b64` (a base64-encoded 32-byte Ed25519 public key) in `MeshControlClient.PairAccept`, `MeshCommand --public-key`, and `MeshPage`. Failed or expired offers are recorded in `$consumedTokens` so retries cannot bypass expiry or scope checks.
+- **`TcpTransportClient` `'error'` key on `bsm.build.delegate`:** Rigmesh `TcpTransportClient` rejects frames carrying an `'error'` key and drops `job_id`. On failed remote `bsm.build.delegate` responses with `job_id`, `buildDelegateNetwork()` replaces `'error'` with `'error_summary'` and returns `status: "failed"`, and `buildDelegateIpc()` maps `'error_summary'` back to `'error'`.
+- **Server-generated `request_id`:** `bsm.invoke` and `bsm.panel.action` always generate `request_id` server-side and ignore caller-supplied values to prevent cross-peer hijack.
+- **Timeout ceiling alignment:** `MeshApp::MAX_INVOKE_TIMEOUT_MS` and `MeshActionPolicy.MaxInvokeTimeoutMs` are both `1_800_000` ms (`Limits.Long`) so `MeshHostRunner` and `MeshApp.php` never prematurely clamp `Limits.Start` (600 s) or `Limits.Long` (1800 s).
+
 ## Offline and loopback verification
 
 Run only the checks relevant to what changed, and label every result honestly as `measured`, `simulated`, or `untested` (offline or loopback runs do not prove live-host behavior).
@@ -107,13 +119,15 @@ git ls-files -z '*.py' | xargs -0 -r python3 -c 'import sys, ast; [ast.parse(ope
 
 ### .NET offline tests
 
+On Ubuntu 24.04 Linux, pass `-p:UseAppHost=false` to `dotnet restore` and `dotnet run`:
+
 ```bash
-dotnet restore tools/server-management/Mesh.Tests/Mesh.Tests.csproj --configfile tools/server-management/NuGet.Config -p:NuGetAudit=false --disable-parallel
-dotnet run --project tools/server-management/Mesh.Tests/Mesh.Tests.csproj --no-restore --configuration Release --disable-build-servers -p:UseSharedCompilation=false
+dotnet restore tools/server-management/Mesh.Tests/Mesh.Tests.csproj --configfile tools/server-management/NuGet.Config -p:NuGetAudit=false --disable-parallel -p:UseAppHost=false
+dotnet run --project tools/server-management/Mesh.Tests/Mesh.Tests.csproj --no-restore --configuration Release --disable-build-servers -p:UseSharedCompilation=false -p:UseAppHost=false
 python3 -m unittest discover -s tools/launcher/native/tests -p test_release.py -v
 ```
 
-`Launcher.Tests` runs on Windows after publishing `Civ13.exe` (or via the `Native Windows launcher` workflow):
+`Launcher.Tests` and `SocialContracts` are Windows-only (`Launcher.Tests` runs after publishing `Civ13.exe`, or via the `Native Windows launcher` workflow):
 
 ```powershell
 ./tools/launcher/native/Build.ps1 -Dotnet <dotnet> -Python <python>

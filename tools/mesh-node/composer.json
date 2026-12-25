@@ -17,7 +17,8 @@
         { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-storage" },
         { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-ram" },
         { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-peripherals" },
-        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-stream" }
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-stream" },
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-audio" }
     ],
     "require": {
         "php": "^8.6",
