@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
+using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
@@ -179,12 +180,12 @@ public static class LocalHosting {
         return games;
     }
 
-    // One line per game for the setup details and the console: the top game runs here, the rest wait.
+    // One line per game for the setup details and the console: the top game runs with Start server, others from Other games.
     public static IReadOnlyList<string> GameLines(HostProfile host) {
         var lines = new List<string> { $"{host.Name}: enabled, run by this launcher (port {host.Port})." };
         foreach (var game in host.OtherGames)
             lines.Add(game.Enabled
-                ? $"{game.Name}: marked enabled, but this launcher runs only {host.Name}; nothing was started for it."
+                ? $"{game.Name}: enabled (port {game.Port}{(game.Group != null ? ", group " + Path.GetFileName(game.Group) : "")}, {game.GameDirectory}); start or stop it from the Other games row."
                 : $"{game.Name}: disabled (port {game.Port}{(game.Group != null ? ", group " + Path.GetFileName(game.Group) : "")}, {game.GameDirectory}).");
         if (host.GamesProblem != null) lines.Add("Other games ignored: " + host.GamesProblem);
         return lines;
@@ -197,6 +198,81 @@ public static class LocalHosting {
         foreach (var argument in new[] { host.World, host.Port.ToString(), "-trusted", "-public", "-close", "-log", "logs/world.log" })
             start.ArgumentList.Add(argument);
         return start;
+    }
+
+    // Other games launched manually from the Host server tab's Other games row.
+    public static ProcessStartInfo DaemonStart(HostGame game, string byondBin) {
+        var start = new ProcessStartInfo(Path.Combine(byondBin, "dd.exe")) {
+            UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = game.GameDirectory };
+        foreach (var argument in new[] { game.World, game.Port.ToString(CultureInfo.InvariantCulture), "-trusted", "-invisible", "-close", "-log", "logs/world.log" })
+            start.ArgumentList.Add(argument);
+        return start;
+    }
+
+    public static string StartOtherGame(HostGame game, string byondBin, Func<int, bool> listening, Action<ProcessStartInfo> start) {
+        if (!game.Enabled) return $"{game.Name} is disabled in host.json; set enabled: true to start it.";
+        if (listening(game.Port)) return $"{game.Name} is already running on port {game.Port}.";
+        if (!File.Exists(Path.Combine(game.GameDirectory, game.World)))
+            return $"{game.Name}: world {game.World} is missing in {game.GameDirectory}.";
+        Directory.CreateDirectory(Path.Combine(game.GameDirectory, "logs"));
+        start(DaemonStart(game, byondBin));
+        return $"Started {game.Name}: {game.World} on port {game.Port}.";
+    }
+
+    public static string? SendLoopbackTopic(int port, string query, TimeSpan? timeout = null) {
+        try {
+            using var cancel = new CancellationTokenSource(timeout ?? TimeSpan.FromSeconds(5));
+            using var client = new TcpClient(AddressFamily.InterNetwork) { NoDelay = true };
+            client.ConnectAsync(IPAddress.Loopback, port, cancel.Token).AsTask().GetAwaiter().GetResult();
+            using var stream = client.GetStream();
+            var packet = MidiKeyboard.Packet(query.StartsWith('?') ? query : "?" + query);
+            stream.WriteAsync(packet, cancel.Token).AsTask().GetAwaiter().GetResult();
+            var response = ByondStatus.ReadResponse(stream, cancel.Token).GetAwaiter().GetResult().Span;
+            return response.Length > 6 && response[4] == 0x06 ? Encoding.UTF8.GetString(response[5..^1]) : null;
+        } catch (Exception e) when (e is IOException or SocketException or OperationCanceledException) {
+            return null;
+        }
+    }
+
+    public static string StopOtherGame(HostGame game, Func<int, bool> listening, Func<int, string, string?>? sendTopic = null) {
+        if (!listening(game.Port)) return $"{game.Name} is not running on port {game.Port}.";
+        var tokenPath = Path.Combine(game.GameDirectory, "config", "lifecycle-token.txt");
+        string token;
+        try { token = File.Exists(tokenPath) ? File.ReadAllText(tokenPath).Trim() : ""; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { token = ""; }
+        static bool IsLowerHex(string? value, int length) =>
+            value != null && value.Length == length && value.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'));
+        if (!IsLowerHex(token, 32))
+            return $"{game.Name} cannot be stopped safely: config/lifecycle-token.txt is missing or invalid.";
+        var send = sendTopic ?? ((p, q) => SendLoopbackTopic(p, q));
+        var statusRaw = send(game.Port, $"?host_lifecycle=1&token={token}&action=status");
+        string? session = null;
+        string? statusError = null;
+        if (!string.IsNullOrEmpty(statusRaw)) {
+            try {
+                using var doc = JsonDocument.Parse(statusRaw);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object) {
+                    statusError = Str(doc.RootElement, "error");
+                    if (Flag(doc.RootElement, "ok")) {
+                        var candidate = Str(doc.RootElement, "session");
+                        if (IsLowerHex(candidate, 32)) session = candidate;
+                    }
+                }
+            } catch (JsonException) { }
+        }
+        if (session == null)
+            return $"{game.Name} did not accept lifecycle status ({statusError ?? "no answer"}).";
+        var op = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+        var stopRaw = send(game.Port, $"?host_lifecycle=1&token={token}&action=save_shutdown&session={session}&operation={op}&warn=0");
+        if (!string.IsNullOrEmpty(stopRaw)) {
+            try {
+                using var doc = JsonDocument.Parse(stopRaw);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object && Flag(doc.RootElement, "ok"))
+                    return $"Requested clean save-and-stop for {game.Name} (port {game.Port}).";
+                return $"{game.Name} refused stop: {Str(doc.RootElement, "error") ?? "no answer"}.";
+            } catch (JsonException) { }
+        }
+        return $"{game.Name} refused stop: no answer.";
     }
 
     public static ProcessStartInfo BotStart(HostBot bot) {

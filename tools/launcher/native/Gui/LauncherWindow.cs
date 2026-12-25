@@ -89,6 +89,10 @@ internal sealed partial class LauncherWindow : Form {
     private string? mainlandRegion;
     private bool controlInGroup = true;
     private Button? hostStart;
+    private ComboBox? otherGamesPicker;
+    private Label? otherGameStatus;
+    private Button? otherGameStart, otherGameStop, otherGameCheck;
+    private bool otherGameBusy;
     // The groups this host runs (LocalHosting.ServedGroups). With one, the picker and its row stay hidden.
     private HostProfile? hostMain;
     private IReadOnlyList<ServedGroup> servedGroups = [];
@@ -493,6 +497,31 @@ internal sealed partial class LauncherWindow : Form {
             }
             bottomStack.Controls.Add(server);
         }
+        if (profile.OtherGames.Count > 0) {
+            var otherRow = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Size = Size.Empty, WrapContents = true, Margin = new Padding(0, 4, 0, 0), Padding = Padding.Empty, BackColor = Color.Transparent };
+            otherRow.Controls.Add(new Label {
+                Text = "Other games:", AutoSize = false, Width = LogicalToDeviceUnits(82), Height = LogicalToDeviceUnits(26),
+                TextAlign = ContentAlignment.MiddleLeft, Font = new Font(Font, FontStyle.Bold), ForeColor = StatusPaint.Muted,
+                Margin = new Padding(0, 3, 4, 3), BackColor = Color.Transparent
+            });
+            otherGamesPicker = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = LogicalToDeviceUnits(190), Margin = new Padding(0, 3, 6, 3), AccessibleName = "Other game" };
+            foreach (var game in profile.OtherGames) otherGamesPicker.Items.Add(game.Name);
+            otherGamesPicker.SelectedIndex = 0;
+            otherGameStart = new Button { Text = "Start", AutoSize = true, Enabled = false, Margin = new Padding(0, 3, 6, 3) };
+            otherGameStop = new Button { Text = "Save and stop", AutoSize = true, Enabled = false, Margin = new Padding(0, 3, 6, 3) };
+            otherGameCheck = new Button { Text = "Check status", AutoSize = true, Enabled = true, Margin = new Padding(0, 3, 6, 3) };
+            otherGameStatus = new Label { AutoSize = true, Margin = new Padding(4, 8, 0, 3), ForeColor = StatusPaint.Muted, Text = "" };
+            otherGamesPicker.SelectedIndexChanged += (_, _) => {
+                if (otherGameStatus != null) otherGameStatus.Text = "";
+                UpdateOtherGameButtons();
+            };
+            otherGameStart.Click += async (_, _) => await RunOtherGameAction(profile, "start");
+            otherGameStop.Click += async (_, _) => await RunOtherGameAction(profile, "stop");
+            otherGameCheck.Click += async (_, _) => await RunOtherGameAction(profile, "status");
+            otherRow.Controls.AddRange([otherGamesPicker, otherGameStart, otherGameStop, otherGameCheck, otherGameStatus]);
+            bottomStack.Controls.Add(otherRow);
+            UpdateOtherGameButtons();
+        }
         bottomCard.Controls.Add(bottomStack);
         bottomCard.SizeChanged += (_, _) => {
             var innerW = Math.Max(200, bottomCard.ClientSize.Width - bottomCard.Padding.Horizontal);
@@ -875,7 +904,51 @@ internal sealed partial class LauncherWindow : Form {
         refreshButton.Enabled = startupDone && !busy && Provider != null;
         UpdateGatewayCheckButton();
         if (hostStart != null) hostStart.Enabled = ready;
+        UpdateOtherGameButtons();
         UpdateJoinButton();
+    }
+
+    private HostGame? SelectedOtherGame(HostProfile? profile = null) {
+        var source = (profile ?? hostMain)?.OtherGames;
+        if (source == null || otherGamesPicker == null || otherGamesPicker.SelectedIndex < 0 || otherGamesPicker.SelectedIndex >= source.Count)
+            return null;
+        return source[otherGamesPicker.SelectedIndex];
+    }
+
+    private void UpdateOtherGameButtons() {
+        var game = SelectedOtherGame();
+        var usable = !otherGameBusy && game != null;
+        if (otherGamesPicker != null) otherGamesPicker.Enabled = !otherGameBusy;
+        if (otherGameStart != null) otherGameStart.Enabled = usable && byond != null && game!.Enabled;
+        if (otherGameStop != null) otherGameStop.Enabled = usable && game!.Enabled;
+        if (otherGameCheck != null) otherGameCheck.Enabled = usable;
+    }
+
+    private async Task RunOtherGameAction(HostProfile profile, string action) {
+        if (otherGameBusy || SelectedOtherGame(profile) is not { } game) return;
+        otherGameBusy = true;
+        UpdateOtherGameButtons();
+        try {
+            string message;
+            if (action == "start") {
+                if (byond is not { } bin) { message = "BYOND is not ready yet."; }
+                else message = await Task.Run(() => LocalHosting.StartOtherGame(game, bin, LocalHosting.Listening, start => Process.Start(start)));
+            } else if (action == "stop") {
+                message = await Task.Run(() => LocalHosting.StopOtherGame(game, LocalHosting.Listening));
+            } else {
+                var running = await Task.Run(() => LocalHosting.Listening(game.Port));
+                message = running ? $"{game.Name}: running on port {game.Port}." : $"{game.Name}: not running (port {game.Port}).";
+            }
+            if (otherGameStatus != null) otherGameStatus.Text = message;
+            HostLine(message);
+        } catch (Exception e) when (e is Win32Exception or IOException or InvalidOperationException or UnauthorizedAccessException) {
+            var message = $"{game.Name}: {e.Message}";
+            if (otherGameStatus != null) otherGameStatus.Text = message;
+            HostLine(message);
+        } finally {
+            otherGameBusy = false;
+            UpdateOtherGameButtons();
+        }
     }
 
     private string? Provider => officialRadio.Checked ? "Civ13.com" : valRadio.Checked ? "ValZarGaming" : null;
