@@ -85,6 +85,27 @@ public sealed record MeshBuildDelegateResult(
     string ArtifactsScope,
     string Provenance);
 
+public sealed record MeshBuildJobStatus(
+    string JobId,
+    string Project,
+    string Target,
+    string State,
+    string ArtifactsScope,
+    long? UpdatedAtUnix,
+    string? ErrorSummary,
+    string Provenance);
+
+public sealed record MeshBuildJobLogs(
+    string JobId,
+    string State,
+    IReadOnlyList<string> Lines,
+    bool Truncated);
+
+public sealed record MeshBuildJobCancelResult(
+    string JobId,
+    string State,
+    bool Canceled);
+
 // Typed client over IMeshClient for B2/B4 rigmesh node control operations (design sec. 2.1).
 public sealed class MeshControlClient(IMeshClient client) {
     public static readonly HashSet<string> AllowedTunnelPurposes = new(StringComparer.Ordinal) { "game", "transfer", "doorman", "relay_control" };
@@ -92,11 +113,13 @@ public sealed class MeshControlClient(IMeshClient client) {
     public static readonly HashSet<string> AllowedStorageScopes = new(StringComparer.Ordinal) { "records", "front_door", "savestream", "builds" };
     public static readonly HashSet<string> AllowedStorageDirections = new(StringComparer.Ordinal) { "plan", "push", "pull" };
     public static readonly HashSet<string> AllowedDelegatedOps = new(StringComparer.Ordinal) { "ai.translate", "edge.translate", "render.view", "audio.tts_synthesize" };
+    public static readonly HashSet<string> AllowedBuildJobStates = new(StringComparer.Ordinal) { "queued", "running", "succeeded", "failed", "canceled", "timed_out" };
     private static readonly HashSet<string> ForbiddenDelegateArgKeys = new(StringComparer.OrdinalIgnoreCase) {
         "command", "cmd", "shell", "argv", "script", "flags", "path", "cwd", "env",
     };
     private static readonly byte[] PngSignature = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
     public const int MaxDelegatedFeatures = 16;
+    public const int MaxBuildLogLines = 200;
     public const int MaxTranslateTextChars = 2000;
     public const int MaxRenderDumpBytes = 8 * 1024 * 1024;
     public const int MaxRenderPngBytes = 16 * 1024 * 1024;
@@ -169,10 +192,24 @@ public sealed class MeshControlClient(IMeshClient client) {
         var hasRelay = Bool(obj, "has_relay");
         // Do not substitute logical_cores for free_cores: missing headroom must stay null so placement stays unknown.
         var freeCores = NonNegativeDouble(obj, "free_cores");
+        var cpuUtilizationPct = BoundedDouble(obj, "cpu_utilization_pct", 0.0, 100.0);
+        var thermalCelsius = BoundedDouble(obj, "thermal_celsius", -50.0, 200.0);
+        var batteryPct = BoundedInt(obj, "battery_pct", 0, 100);
         var freeMemoryMb = NonNegativeDouble(obj, "free_memory_mb");
         var freeDiskMb = NonNegativeDouble(obj, "free_disk_mb");
         var usedPorts = ReadPorts(obj["used_ports"]);
-        return new MeshHostMetrics(hostId, online, isPrimary, hasRelay, freeCores, freeMemoryMb, freeDiskMb, usedPorts);
+        return new MeshHostMetrics(
+            hostId,
+            online,
+            isPrimary,
+            hasRelay,
+            freeCores,
+            freeMemoryMb,
+            freeDiskMb,
+            usedPorts,
+            cpuUtilizationPct,
+            thermalCelsius,
+            batteryPct);
     }
 
     public async Task<MeshControlResult<MeshPanelSnapshot>> PanelSnapshot(string? peerId = null, CancellationToken ct = default) {
@@ -524,6 +561,103 @@ public sealed class MeshControlClient(IMeshClient client) {
             reply.Header);
     }
 
+    public async Task<MeshControlResult<MeshBuildJobStatus>> BuildStatus(
+        string jobId,
+        string? peerId = null,
+        CancellationToken ct = default) {
+        ValidateJobId(jobId, nameof(jobId));
+        ValidateOptionalPeerId(peerId, nameof(peerId));
+        var fields = new JsonObject { ["job_id"] = jobId };
+        if (peerId != null) fields["peer"] = peerId;
+        var reply = await client.Request("bsm.build.status", fields, ct: ct);
+        if (!reply.Ok)
+            return MeshControlResult<MeshBuildJobStatus>.Fail(reply.Error ?? "bsm.build.status failed", reply.Header);
+        var artifactsScope = Str(reply.Header, "artifacts_scope") ?? "";
+        if (artifactsScope != "builds")
+            return MeshControlResult<MeshBuildJobStatus>.Fail("bsm.build.status returned unexpected artifacts_scope", reply.Header);
+        var state = Str(reply.Header, "state") ?? "";
+        if (!AllowedBuildJobStates.Contains(state))
+            return MeshControlResult<MeshBuildJobStatus>.Fail("bsm.build.status returned invalid state", reply.Header);
+        return MeshControlResult<MeshBuildJobStatus>.Success(
+            new MeshBuildJobStatus(
+                JobId: Str(reply.Header, "job_id") ?? jobId,
+                Project: Str(reply.Header, "project") ?? "",
+                Target: Str(reply.Header, "target") ?? "",
+                State: state,
+                ArtifactsScope: artifactsScope,
+                UpdatedAtUnix: NonNegativeLong(reply.Header, "updated_at_unix"),
+                ErrorSummary: Str(reply.Header, "error_summary"),
+                Provenance: Str(reply.Header, "provenance") ?? "untested"),
+            reply.Header);
+    }
+
+    public async Task<MeshControlResult<MeshBuildJobLogs>> BuildLogs(
+        string jobId,
+        int limit = 50,
+        string? peerId = null,
+        CancellationToken ct = default) {
+        ValidateJobId(jobId, nameof(jobId));
+        ValidateOptionalPeerId(peerId, nameof(peerId));
+        var clampedLimit = Math.Clamp(limit, 1, MaxBuildLogLines);
+        var fields = new JsonObject {
+            ["job_id"] = jobId,
+            ["limit"] = clampedLimit,
+        };
+        if (peerId != null) fields["peer"] = peerId;
+        var reply = await client.Request("bsm.build.logs", fields, ct: ct);
+        if (!reply.Ok)
+            return MeshControlResult<MeshBuildJobLogs>.Fail(reply.Error ?? "bsm.build.logs failed", reply.Header);
+        var state = Str(reply.Header, "state") ?? "";
+        if (!AllowedBuildJobStates.Contains(state))
+            return MeshControlResult<MeshBuildJobLogs>.Fail("bsm.build.logs returned invalid state", reply.Header);
+        var lines = new List<string>();
+        if (reply.Header["lines"] is JsonArray arr) {
+            foreach (var item in arr) {
+                if (item is JsonValue v && v.TryGetValue<string>(out var line))
+                    lines.Add(line);
+            }
+        }
+        return MeshControlResult<MeshBuildJobLogs>.Success(
+            new MeshBuildJobLogs(
+                JobId: Str(reply.Header, "job_id") ?? jobId,
+                State: state,
+                Lines: lines,
+                Truncated: Bool(reply.Header, "truncated")),
+            reply.Header);
+    }
+
+    public async Task<MeshControlResult<MeshBuildJobCancelResult>> BuildCancel(
+        string jobId,
+        string? peerId = null,
+        CancellationToken ct = default) {
+        ValidateJobId(jobId, nameof(jobId));
+        ValidateOptionalPeerId(peerId, nameof(peerId));
+        var fields = new JsonObject { ["job_id"] = jobId };
+        if (peerId != null) fields["peer"] = peerId;
+        var reply = await client.Request("bsm.build.cancel", fields, ct: ct);
+        if (!reply.Ok)
+            return MeshControlResult<MeshBuildJobCancelResult>.Fail(reply.Error ?? "bsm.build.cancel failed", reply.Header);
+        var state = Str(reply.Header, "state") ?? "";
+        if (!AllowedBuildJobStates.Contains(state))
+            return MeshControlResult<MeshBuildJobCancelResult>.Fail("bsm.build.cancel returned invalid state", reply.Header);
+        return MeshControlResult<MeshBuildJobCancelResult>.Success(
+            new MeshBuildJobCancelResult(
+                JobId: Str(reply.Header, "job_id") ?? jobId,
+                State: state,
+                Canceled: Bool(reply.Header, "canceled")),
+            reply.Header);
+    }
+
+    private static void ValidateJobId(string jobId, string paramName) {
+        if (string.IsNullOrEmpty(jobId) || jobId == "." || jobId.Contains("..", StringComparison.Ordinal) || !BuildId.IsMatch(jobId))
+            throw new ArgumentException("Invalid job id.", paramName);
+    }
+
+    private static void ValidateOptionalPeerId(string? peerId, string paramName) {
+        if (peerId != null && (string.IsNullOrEmpty(peerId) || peerId.Contains("..", StringComparison.Ordinal) || !MeshActionPolicy.PeerId.IsMatch(peerId)))
+            throw new ArgumentException("Invalid peer id.", paramName);
+    }
+
     private static void ValidateRelativePath(string relPath, string paramName) {
         if (relPath.Length == 0) return;
         if (relPath.IndexOfAny(['\0', '\r', '\n', '\\']) >= 0)
@@ -726,6 +860,26 @@ public sealed class MeshControlClient(IMeshClient client) {
         else if (v.TryGetValue<decimal>(out var mv)) d = (double)mv;
         else return null;
         return double.IsFinite(d) && d >= 0.0 ? d : null;
+    }
+
+    private static double? BoundedDouble(JsonObject obj, string name, double min, double max) {
+        if (obj[name] is not JsonValue v) return null;
+        double d;
+        if (v.TryGetValue<double>(out var dv)) d = dv;
+        else if (v.TryGetValue<int>(out var iv)) d = iv;
+        else if (v.TryGetValue<long>(out var lv)) d = lv;
+        else if (v.TryGetValue<decimal>(out var mv)) d = (double)mv;
+        else return null;
+        return double.IsFinite(d) && d >= min && d <= max ? d : null;
+    }
+
+    private static int? BoundedInt(JsonObject obj, string name, int min, int max) {
+        if (obj[name] is not JsonValue v) return null;
+        int n;
+        if (v.TryGetValue<int>(out var iv)) n = iv;
+        else if (v.TryGetValue<long>(out var lv) && lv is >= int.MinValue and <= int.MaxValue) n = (int)lv;
+        else return null;
+        return n >= min && n <= max ? n : null;
     }
 
     private static string? Str(JsonObject obj, string name) =>

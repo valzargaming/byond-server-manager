@@ -952,6 +952,7 @@ Console.WriteLine($"Mesh client tests passed ({assertions} assertions).");
                     ["ok"] = true, ["host_id"] = "box2", ["peer_id"] = "peer-box2", ["online"] = true,
                     ["is_primary"] = false, ["has_relay"] = false,
                     ["free_cores"] = 8, ["logical_cores"] = 16,
+                    ["cpu_utilization_pct"] = 50.0, ["thermal_celsius"] = 48.5, ["battery_pct"] = 95,
                     ["free_memory_mb"] = 8192.5, ["total_memory_mb"] = 16384, ["free_disk_mb"] = 60000,
                     ["used_ports"] = new JsonArray(1720),
                 }, [])
@@ -959,6 +960,7 @@ Console.WriteLine($"Mesh client tests passed ({assertions} assertions).");
                     ["ok"] = true, ["host_id"] = "box1", ["peer_id"] = "peer-box1", ["online"] = true,
                     ["is_primary"] = true, ["has_relay"] = true,
                     ["free_cores"] = 1.5, ["logical_cores"] = 4,
+                    ["cpu_utilization_pct"] = 62.5, ["thermal_celsius"] = 71.0, ["battery_pct"] = 100,
                     ["free_memory_mb"] = 1024, ["total_memory_mb"] = 8192, ["free_disk_mb"] = 8192,
                     ["used_ports"] = new JsonArray(1714),
                 }, []),
@@ -1003,23 +1005,25 @@ Console.WriteLine($"Mesh client tests passed ({assertions} assertions).");
     CCheck(peers.Ok && peers.Value!.Count == 1 && peers.Value[0] is { PeerId: "peer-box2", Connected: true }, "peers parsed");
     var localMetrics = await ctrl.Metrics();
     CCheck(localMetrics.Ok && lastOp == "bsm.metrics" && lastFields == null
-        && localMetrics.Value is { HostId: "box1", Online: true, IsPrimary: true, HasRelay: true, FreeCores: 1.5, FreeMemoryMb: 1024, FreeDiskMb: 8192 }
-        && localMetrics.Value.UsedPorts.SetEquals([1714]), "local bsm.metrics parsed");
+        && localMetrics.Value is { HostId: "box1", Online: true, IsPrimary: true, HasRelay: true, FreeCores: 1.5, FreeMemoryMb: 1024, FreeDiskMb: 8192, CpuUtilizationPct: 62.5, ThermalCelsius: 71.0, BatteryPct: 100 }
+        && localMetrics.Value.UsedPorts.SetEquals([1714]), "local bsm.metrics parsed with live telemetry");
     var peerMetrics = await ctrl.Metrics("peer-box2");
     CCheck(peerMetrics.Ok && lastOp == "bsm.metrics" && lastFields?["peer"]?.GetValue<string>() == "peer-box2"
-        && peerMetrics.Value is { HostId: "box2", Online: true, IsPrimary: false, HasRelay: false, FreeCores: 8.0, FreeMemoryMb: 8192.5, FreeDiskMb: 60000 }
-        && peerMetrics.Value.UsedPorts.SetEquals([1720]), "peer bsm.metrics parsed");
+        && peerMetrics.Value is { HostId: "box2", Online: true, IsPrimary: false, HasRelay: false, FreeCores: 8.0, FreeMemoryMb: 8192.5, FreeDiskMb: 60000, CpuUtilizationPct: 50.0, ThermalCelsius: 48.5, BatteryPct: 95 }
+        && peerMetrics.Value.UsedPorts.SetEquals([1720]), "peer bsm.metrics parsed with live telemetry");
     var noFreeCores = MeshControlClient.ParseHostMetrics(new JsonObject {
         ["host_id"] = "", ["peer_id"] = "peer-box3", ["online"] = true,
         ["free_cores"] = null, ["logical_cores"] = 12,
         ["free_memory_mb"] = 4096, ["free_disk_mb"] = 20000,
     }, fallbackHostId: "box3");
-    CCheck(noFreeCores is { HostId: "box3", Online: true, FreeCores: null, FreeMemoryMb: 4096, FreeDiskMb: 20000 },
+    CCheck(noFreeCores is { HostId: "box3", Online: true, FreeCores: null, FreeMemoryMb: 4096, FreeDiskMb: 20000, CpuUtilizationPct: null, ThermalCelsius: null, BatteryPct: null },
         "ParseHostMetrics uses fallbackHostId and keeps free_cores null instead of copying logical_cores");
     var badMetrics = MeshControlClient.ParseHostMetrics(new JsonObject {
-        ["peer_id"] = "peer-bad", ["free_cores"] = -1, ["free_memory_mb"] = double.NaN, ["used_ports"] = new JsonArray(0, 70000, 1730, "bad"),
+        ["peer_id"] = "peer-bad", ["free_cores"] = -1, ["free_memory_mb"] = double.NaN,
+        ["cpu_utilization_pct"] = 150.0, ["thermal_celsius"] = 500.0, ["battery_pct"] = 120,
+        ["used_ports"] = new JsonArray(0, 70000, 1730, "bad"),
     });
-    CCheck(badMetrics is { HostId: "peer-bad", Online: false, FreeCores: null, FreeMemoryMb: null, FreeDiskMb: null }
+    CCheck(badMetrics is { HostId: "peer-bad", Online: false, FreeCores: null, FreeMemoryMb: null, FreeDiskMb: null, CpuUtilizationPct: null, ThermalCelsius: null, BatteryPct: null }
         && badMetrics.UsedPorts.SetEquals([1730]), "ParseHostMetrics fails closed on omitted online and sanitizes invalid values");
     var offer = await ctrl.PairBegin([MeshScopes.Observe], 300);
     CCheck(offer.Ok && offer.Value!.Token == "tok-abc123" && lastOp == "bsm.pair.begin", "pair-begin parsed");
@@ -1176,6 +1180,33 @@ Console.WriteLine($"Mesh client tests passed ({assertions} assertions).");
                 ["status"] = "completed", ["artifacts_scope"] = "builds", ["provenance"] = "simulated",
             }, []);
         }
+        if (op == "bsm.build.status") {
+            var jobId = fields?["job_id"]?.GetValue<string>();
+            if (jobId == "bld-missing")
+                return new MeshReply(false, "unknown build job_id", new JsonObject { ["ok"] = false, ["job_id"] = jobId }, []);
+            return new MeshReply(true, null, new JsonObject {
+                ["ok"] = true, ["job_id"] = jobId, ["project"] = "civ13", ["target"] = "release-win",
+                ["state"] = "failed", ["artifacts_scope"] = "builds",
+                ["updated_at_unix"] = 1798000123, ["error_summary"] = "compile failed", ["provenance"] = "simulated",
+            }, []);
+        }
+        if (op == "bsm.build.logs") {
+            var jobId = fields?["job_id"]?.GetValue<string>();
+            if (jobId == "bld-missing")
+                return new MeshReply(false, "unknown build job_id", new JsonObject { ["ok"] = false, ["job_id"] = jobId }, []);
+            return new MeshReply(true, null, new JsonObject {
+                ["ok"] = true, ["job_id"] = jobId, ["state"] = "failed",
+                ["lines"] = new JsonArray("step 1", "step 2"), ["truncated"] = true,
+            }, []);
+        }
+        if (op == "bsm.build.cancel") {
+            var jobId = fields?["job_id"]?.GetValue<string>();
+            if (jobId == "bld-missing")
+                return new MeshReply(false, "unknown build job_id", new JsonObject { ["ok"] = false, ["job_id"] = jobId }, []);
+            return new MeshReply(true, null, new JsonObject {
+                ["ok"] = true, ["job_id"] = jobId, ["state"] = "canceled", ["canceled"] = true,
+            }, []);
+        }
         return new MeshReply(false, "unexpected op", new JsonObject(), []);
     }));
 
@@ -1214,9 +1245,69 @@ Console.WriteLine($"Mesh client tests passed ({assertions} assertions).");
     DCheck(buildRes.Ok && buildRes.Value is { JobId: "bld-0123456789abcdef", Project: "civ13", Target: "release-win", Status: "completed", ArtifactsScope: "builds", Provenance: "simulated" },
         "DelegateBuild happy path");
 
+    var statusRes = await delClient.BuildStatus("bld-0123456789abcdef", "peer-build");
+    DCheck(statusRes.Ok && statusRes.Value is {
+            JobId: "bld-0123456789abcdef", Project: "civ13", Target: "release-win",
+            State: "failed", ArtifactsScope: "builds", UpdatedAtUnix: 1798000123L,
+            ErrorSummary: "compile failed", Provenance: "simulated"
+        }, "BuildStatus happy path");
+
+    var logsRes = await delClient.BuildLogs("bld-0123456789abcdef", limit: 999, peerId: "peer-build");
+    DCheck(logsRes.Ok && logsRes.Value is { JobId: "bld-0123456789abcdef", State: "failed", Truncated: true }
+        && logsRes.Value.Lines.SequenceEqual(["step 1", "step 2"])
+        && seenCalls[^1].Fields?["limit"]?.GetValue<int>() == MeshControlClient.MaxBuildLogLines,
+        "BuildLogs happy path and upper limit clamp");
+
+    await delClient.BuildLogs("bld-0123456789abcdef", limit: 0);
+    DCheck(seenCalls[^1].Fields?["limit"]?.GetValue<int>() == 1, "BuildLogs clamps lower limit to 1");
+
+    var cancelRes = await delClient.BuildCancel("bld-0123456789abcdef", "peer-build");
+    DCheck(cancelRes.Ok && cancelRes.Value is { JobId: "bld-0123456789abcdef", State: "canceled", Canceled: true },
+        "BuildCancel happy path");
+
+    DCheck(!(await delClient.BuildStatus("bld-missing")).Ok, "BuildStatus propagates ok:false");
+    DCheck(!(await delClient.BuildLogs("bld-missing")).Ok, "BuildLogs propagates ok:false");
+    DCheck(!(await delClient.BuildCancel("bld-missing")).Ok, "BuildCancel propagates ok:false");
+
+    var badJobReplyClient = new MeshControlClient(new PayloadFakeMeshClient((op, _, _) => op switch {
+        "bsm.build.status" => new MeshReply(true, null, new JsonObject { ["ok"] = true, ["state"] = "bogus", ["artifacts_scope"] = "builds" }, []),
+        "bsm.build.logs" => new MeshReply(true, null, new JsonObject { ["ok"] = true, ["state"] = "bogus", ["lines"] = new JsonArray() }, []),
+        _ => new MeshReply(true, null, new JsonObject { ["ok"] = true, ["state"] = "bogus", ["canceled"] = false }, []),
+    }));
+    DCheck(!(await badJobReplyClient.BuildStatus("bld-1")).Ok, "BuildStatus rejects invalid state");
+    DCheck(!(await badJobReplyClient.BuildLogs("bld-1")).Ok, "BuildLogs rejects invalid state");
+    DCheck(!(await badJobReplyClient.BuildCancel("bld-1")).Ok, "BuildCancel rejects invalid state");
+
     var badScopeBuild = new MeshControlClient(new PayloadFakeMeshClient((_, _, _) =>
         new MeshReply(true, null, new JsonObject { ["ok"] = true, ["job_id"] = "bld-1", ["status"] = "queued", ["artifacts_scope"] = "records" }, [])));
     DCheck(!(await badScopeBuild.DelegateBuild("civ13", "nightly")).Ok, "DelegateBuild rejects unexpected artifacts_scope");
+    DCheck(!(await badScopeBuild.BuildStatus("bld-1")).Ok, "BuildStatus rejects unexpected artifacts_scope");
+
+    // Live free_cores/cpu_utilization_pct/thermal_celsius/battery_pct parsed directly into RegionPlacement.Plan => Benefits.
+    var liveTelemetryHosts = new[] {
+        MeshControlClient.ParseHostMetrics(new JsonObject {
+            ["host_id"] = "box-busy", ["online"] = true, ["is_primary"] = true, ["has_relay"] = true,
+            ["logical_cores"] = 8, ["cpu_utilization_pct"] = 87.5, ["free_cores"] = 1.0,
+            ["thermal_celsius"] = 78.2, ["battery_pct"] = 60,
+            ["free_memory_mb"] = 1536, ["free_disk_mb"] = 12000, ["used_ports"] = new JsonArray(1714),
+        }),
+        MeshControlClient.ParseHostMetrics(new JsonObject {
+            ["host_id"] = "box-idle", ["online"] = true, ["is_primary"] = false, ["has_relay"] = false,
+            ["logical_cores"] = 8, ["cpu_utilization_pct"] = 0.0, ["free_cores"] = 8.0,
+            ["thermal_celsius"] = 39.5, ["battery_pct"] = 100,
+            ["free_memory_mb"] = 8192, ["free_disk_mb"] = 60000, ["used_ports"] = new JsonArray(1720),
+        }),
+    };
+    DCheck(liveTelemetryHosts[0] is { FreeCores: 1.0, CpuUtilizationPct: 87.5, ThermalCelsius: 78.2, BatteryPct: 60 }
+        && liveTelemetryHosts[1] is { FreeCores: 8.0, CpuUtilizationPct: 0.0, ThermalCelsius: 39.5, BatteryPct: 100 },
+        "Live telemetry samples preserve free_cores/cpu_utilization_pct/thermal_celsius/battery_pct");
+    var livePlacement = RegionPlacement.Plan(
+        [new RegionDemand("ocean", "box-busy", Players: 0, 1.0, 512.0, 2048.0, [1730])],
+        liveTelemetryHosts,
+        DateTimeOffset.Parse("2026-06-01T12:00:00Z"));
+    DCheck(livePlacement.Count == 1
+        && livePlacement[0] is { RegionId: "ocean", Verdict: PlacementVerdict.Benefits, FromHostId: "box-busy", ToHostId: "box-idle", OperatorApprovalRequired: true },
+        "Live free_cores telemetry flows straight into RegionPlacement.Plan yielding Benefits verdict");
 
     // Input validation / fail-closed checks.
     await DThrowsAsync<ArgumentException>(() => delClient.DelegateOp("shell.exec", new JsonObject()), "DelegateOp rejects non-allowlisted op");
@@ -1232,6 +1323,14 @@ Console.WriteLine($"Mesh client tests passed ({assertions} assertions).");
     await DThrowsAsync<ArgumentException>(() => delClient.DelegateBuild("../civ13", "main"), "DelegateBuild rejects traversal project");
     await DThrowsAsync<ArgumentException>(() => delClient.DelegateBuild("civ13", "bad target"), "DelegateBuild rejects invalid target");
     await DThrowsAsync<ArgumentException>(() => delClient.DelegateBuild("civ13", "main", "../peer"), "DelegateBuild rejects invalid peer id");
+    foreach (var badJobId in new[] { "", ".", "..", "../bld", "bld id", new string('j', 65) }) {
+        await DThrowsAsync<ArgumentException>(() => delClient.BuildStatus(badJobId), "BuildStatus rejects invalid job_id: " + badJobId);
+        await DThrowsAsync<ArgumentException>(() => delClient.BuildLogs(badJobId), "BuildLogs rejects invalid job_id: " + badJobId);
+        await DThrowsAsync<ArgumentException>(() => delClient.BuildCancel(badJobId), "BuildCancel rejects invalid job_id: " + badJobId);
+    }
+    await DThrowsAsync<ArgumentException>(() => delClient.BuildStatus("bld-1", "../peer"), "BuildStatus rejects invalid peer id");
+    await DThrowsAsync<ArgumentException>(() => delClient.BuildLogs("bld-1", peerId: "../peer"), "BuildLogs rejects invalid peer id");
+    await DThrowsAsync<ArgumentException>(() => delClient.BuildCancel("bld-1", "../peer"), "BuildCancel rejects invalid peer id");
     Console.WriteLine($"Mesh delegation client tests passed ({delAssertions} assertions).");
 }
 
@@ -1246,6 +1345,7 @@ if (!string.IsNullOrWhiteSpace(e2eState)) {
     var e2eInfo = MeshIpcInfo.Read(e2eState, out var e2eProblem);
     CheckE2e(e2eInfo != null && e2eProblem == null, "e2e ipc.json readable: " + e2eProblem);
     var live = MeshClient.For(e2eInfo!, TimeSpan.FromSeconds(10));
+    var liveCtrl = new MeshControlClient(live);
     var liveHello = await live.Request("bsm.hello");
     CheckE2e(liveHello.Ok, "e2e bsm.hello ok: " + liveHello.Error);
     CheckE2e(liveHello.Text("schema") == "bsm.mesh.v1", "e2e schema");
@@ -1260,10 +1360,25 @@ if (!string.IsNullOrWhiteSpace(e2eState)) {
     CheckE2e(liveMetrics.Ok
         && liveMetrics.Header["online"]?.GetValue<bool>() == true
         && liveMetrics.Text("peer_id") == liveHello.Text("peer_id")
+        && liveMetrics.Header.ContainsKey("free_cores")
+        && liveMetrics.Header.ContainsKey("cpu_utilization_pct")
+        && liveMetrics.Header.ContainsKey("thermal_celsius")
+        && liveMetrics.Header.ContainsKey("battery_pct")
         && liveMetrics.Header["used_ports"] is JsonArray
         && liveMetrics.Header["features"] is JsonArray
         && liveMetrics.Text("provenance") is "measured" or "simulated" or "untested",
         "e2e bsm.metrics ok with sanitized telemetry");
+    var liveBuild = await liveCtrl.DelegateBuild("civ13", "e2e-check");
+    CheckE2e(liveBuild.Ok && liveBuild.Value is { Status: "queued", ArtifactsScope: "builds" }, "e2e bsm.build.delegate ok");
+    var liveBuildStatus = await liveCtrl.BuildStatus(liveBuild.Value!.JobId);
+    CheckE2e(liveBuildStatus.Ok && liveBuildStatus.Value is { State: "queued", Project: "civ13", Target: "e2e-check" }, "e2e bsm.build.status ok");
+    var liveBuildLogs = await liveCtrl.BuildLogs(liveBuild.Value.JobId);
+    CheckE2e(liveBuildLogs.Ok && liveBuildLogs.Value is { State: "queued" } && liveBuildLogs.Value.Lines.Count >= 1, "e2e bsm.build.logs ok");
+    var liveBuildCancel = await liveCtrl.BuildCancel(liveBuild.Value.JobId);
+    CheckE2e(liveBuildCancel.Ok && liveBuildCancel.Value is { State: "canceled", Canceled: true }, "e2e bsm.build.cancel ok");
+    var liveBuildCancelRepeat = await liveCtrl.BuildCancel(liveBuild.Value.JobId);
+    CheckE2e(liveBuildCancelRepeat.Ok && liveBuildCancelRepeat.Value is { State: "canceled", Canceled: false }, "e2e bsm.build.cancel idempotent");
+    CheckE2e(!(await liveCtrl.BuildStatus("bld-does-not-exist")).Ok, "e2e unknown build job_id refused");
     var liveDenied = await new MeshClient(e2eInfo!.Port, new string('0', 64), TimeSpan.FromSeconds(5)).Request("bsm.hello");
     CheckE2e(!liveDenied.Ok && liveDenied.Error == "unauthorized", "e2e wrong token refused");
     var liveUnknown = await live.Request("bsm.unknown_test_op");
