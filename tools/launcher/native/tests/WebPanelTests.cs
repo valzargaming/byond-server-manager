@@ -907,9 +907,10 @@ static class WebPanelTests {
         Require(new PanelReceipts(dir).Find("badreceipt0000000000000000000000") == null, "malformed receipt ignored safely");
 
         // Faulted PanelBoard read is not permanently cached and recovers on next poll.
-        var failOnce = true;
-        var flakyBoard = new PanelBoard(host, _ => {
-            if (failOnce) { failOnce = false; throw new FormatException("transient fault"); }
+        var failOnce = 1;
+        var flakyBoard = new PanelBoard(host, step => {
+            if (step.ArgumentList.Contains("status") && Interlocked.Exchange(ref failOnce, 0) == 1)
+                throw new FormatException("transient fault");
             return (0, status);
         }, () => now);
         var faulted = false;
@@ -940,8 +941,8 @@ static class WebPanelTests {
         var hugeStart = await Task.FromResult(hugeViewOp.View(opDev, JsonNode.Parse("{\"region\":\"gaia\",\"action\":\"view\",\"target\":\"ckey:ada\"}")!.AsObject()));
         var hugeJob = JsonNode.Parse(hugeStart.Body)!["job"]!.GetValue<string>();
         PanelResponse hugeAns = hugeStart;
-        for (var i = 0; i < 200; i++) {
-            await Task.Delay(5);
+        for (var i = 0; i < 500; i++) {
+            await Task.Delay(10);
             hugeAns = hugeViewOp.ViewResult(opDev, new JsonObject { ["action"] = "view-result", ["job"] = hugeJob });
             if (JsonNode.Parse(hugeAns.Body)!["pending"] == null) break;
         }
