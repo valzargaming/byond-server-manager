@@ -174,6 +174,28 @@ static class LocalHostingTests {
         started.Clear();
         LocalHosting.Run(host, @"C:\BYOND\bin", _ => false, started.Add);
         Require(started.Count == 1 && started[0].ArgumentList[1] == "1714", "an enabled other game was started");
+        // Kepler Station entry in host.json games: read cleanly, reported, and never auto-started by Civ13's LocalHosting.Run.
+        Write(new { schema = 1, game_directory = game, world = "civ13.dmb", port = 1714, games = new object[] {
+            new { id = "kepler-station", name = "Kepler Station", enabled = false, game_directory = absent, world = "kepler.dmb", port = 1930 } } });
+        host = LocalHosting.Load(launcher)!;
+        Require(host.GamesProblem is null && host.OtherGames.Count == 1 && host.OtherGames[0].Id == "kepler-station" &&
+            !host.OtherGames[0].Enabled && LocalHosting.GameLines(host)[1].StartsWith("Kepler Station: disabled (port 1930,"),
+            "kepler-station disabled entry not read");
+        started.Clear();
+        LocalHosting.Run(host, @"C:\BYOND\bin", _ => false, started.Add);
+        Require(started.Count == 1 && started[0].ArgumentList[0] == "civ13.dmb" && started[0].ArgumentList[1] == "1714",
+            "disabled kepler-station was started");
+        Write(new { schema = 1, game_directory = game, world = "civ13.dmb", port = 1714, games = new object[] {
+            new { id = "kepler-station", name = "Kepler Station", enabled = true, game_directory = game, world = "civ13.dmb", port = 1930 } } });
+        host = LocalHosting.Load(launcher)!;
+        Require(host.GamesProblem is null && host.OtherGames[0].Enabled &&
+            LocalHosting.GameLines(host)[1].Contains("Kepler Station: marked enabled") &&
+            LocalHosting.GameLines(host)[1].Contains("nothing was started"),
+            "enabled kepler-station was not reported as not run");
+        started.Clear();
+        LocalHosting.Run(host, @"C:\BYOND\bin", _ => false, started.Add);
+        Require(started.Count == 1 && started[0].ArgumentList[0] == "civ13.dmb" && started[0].ArgumentList[1] == "1714",
+            "enabled kepler-station was auto-started by LocalHosting.Run");
 
         var git = Path.Combine(dir, "git.exe");
         File.WriteAllText(git, "");

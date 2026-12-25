@@ -209,7 +209,9 @@ other games this host can run, so they are ready to switch on later:
   {"id": "tdm", "name": "TDM", "enabled": false, "game_directory": "D:/Civ13Regions/tdm/barracks",
    "world": "region.dmb", "port": 1914, "group": "D:/Civ13Regions/tdm.json"},
   {"id": "pocket-stronghold", "name": "Pocket Stronghold", "enabled": false,
-   "game_directory": "D:/GitHub/Pocket-Stronghold-13", "world": "tgstation.dmb", "port": 1920}
+   "game_directory": "D:/GitHub/Pocket-Stronghold-13", "world": "tgstation.dmb", "port": 1920},
+  {"id": "kepler-station", "name": "Kepler Station", "enabled": false,
+   "game_directory": "D:/GitHub/Kepler-Station", "world": "kepler.dmb", "port": 1930}
 ]
 ```
 
