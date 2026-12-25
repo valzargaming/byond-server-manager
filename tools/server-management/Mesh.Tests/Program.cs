@@ -1352,6 +1352,38 @@ Console.WriteLine($"Mesh client tests passed ({assertions} assertions).");
 }
 
 // ---- Optional live E2E against a running bsm-mesh node ----
+{
+    // MeshActionWorker catches runner exceptions and still delivers bsm.reply.
+    JsonObject? delivered = null;
+    var step = 0;
+    var mesh = new FakeMeshClient((op, fields) => {
+        if (op == "bsm.next") {
+            step++;
+            if (step == 1) {
+                return new MeshReply(true, null, new JsonObject {
+                    ["request"] = new JsonObject {
+                        ["request_id"] = "req-err-1",
+                        ["script"] = "shard_group",
+                        ["region"] = "gaia",
+                        ["args"] = new JsonArray("status", "--region", "gaia"),
+                        ["scopes"] = new JsonArray("observe"),
+                    }
+                }, []);
+            }
+            return new MeshReply(true, null, new JsonObject { ["empty"] = true }, []);
+        }
+        if (op == "bsm.reply") {
+            delivered = fields;
+            return new MeshReply(true, null, new JsonObject { ["ok"] = true }, []);
+        }
+        return new MeshReply(false, "unexpected op", new JsonObject(), []);
+    });
+    var throwingRunner = new FakeHostRunner((_, _, _) => throw new InvalidOperationException("python missing"));
+    var paths = new Civ13.ServerManagement.Manager.HostPaths("group.json", null, new Dictionary<string, string>());
+    var worker = new MeshActionWorker(mesh, throwingRunner, paths, new HashSet<string> { "observe" }, new HashSet<string> { "gaia" });
+    var outcome = await worker.StepOnce();
+    Check(outcome.Kind == MeshWorkKind.Handled && delivered != null && delivered["ok"]?.GetValue<bool>() == false, "MeshActionWorker replies cleanly when runner throws");
+}
 var e2eState = Environment.GetEnvironmentVariable("MESH_E2E_STATE");
 if (!string.IsNullOrWhiteSpace(e2eState)) {
     var e2eAssertions = 0;

@@ -146,7 +146,12 @@ public sealed class PanelReceipts(string stateDir) {
     public PanelReceipt? Find(string id) {
         lock (gate) {
             var path = Path.Combine(dir, id + ".json");
-            return File.Exists(path) ? Parse(File.ReadAllText(path)) : null;
+            if (!File.Exists(path)) return null;
+            try {
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(stream);
+                return Parse(reader.ReadToEnd());
+            } catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return null; }
         }
     }
 
@@ -154,8 +159,14 @@ public sealed class PanelReceipts(string stateDir) {
         lock (gate) {
             Directory.CreateDirectory(dir);
             var path = Path.Combine(dir, receipt.Id + ".json");
-            File.WriteAllText(path + ".tmp", receipt.ToJson().ToJsonString());
-            File.Move(path + ".tmp", path, true);
+            var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try {
+                File.WriteAllText(tmp, receipt.ToJson().ToJsonString());
+                HostSettings.ReplaceFile(tmp, path);
+            } finally {
+                try { if (File.Exists(tmp)) File.Delete(tmp); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            }
             var files = new DirectoryInfo(dir).GetFiles("*.json").OrderByDescending(file => file.LastWriteTimeUtc).ToList();
             foreach (var old in files.Skip(Keep)) old.Delete();
         }
@@ -413,7 +424,7 @@ public sealed class PanelBackend : IPanelBackend, IPanelOperator {
     // force-stopped from the phone: the update is cancelled and the region started again, as the window's "No" does.
     private (string, string) Deploy(HostControl control, string region, Action<string> progress) {
         var output = new StringBuilder();
-        var exit = runners.Streamed(LocalHosting.GroupScriptStep(control, "deploy", false, [region]), line => {
+        var exit = runners.Streamed(LocalHosting.GroupScriptStep(control, "deploy", false, region == "all" ? [] : [region]), line => {
             output.AppendLine(line);
             if (line.Trim().Length > 0 && !line.TrimStart().StartsWith('{')) progress(line.Trim().Length > 200 ? line.Trim()[..200] : line.Trim());
         });

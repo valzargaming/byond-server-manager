@@ -644,10 +644,17 @@ public static class LocalHosting {
     // shard_group.py answers {"ok", "regions": {id: status}} for status, and {"ok", "accepted": {id: ...},
     // "refused": {id: reason}} (or "refused": "reason" for the whole group) for an action.
     public static ControlAnswer ParseGroup(string action, int exit, string output) {
-        var line = output.Split('\n').Select(text => text.Trim()).LastOrDefault(text => text.StartsWith('{')) ?? "";
-        JsonDocument document;
-        try { document = JsonDocument.Parse(line); }
-        catch (JsonException) { return new ControlAnswer(false, $"The group script gave no answer (exit {exit}).", false); }
+        JsonDocument? document = null;
+        foreach (var candidate in output.Split('\n').Reverse()) {
+            var trimmed = candidate.Trim();
+            if (!trimmed.StartsWith('{')) continue;
+            try {
+                var parsed = JsonDocument.Parse(trimmed);
+                if (parsed.RootElement.ValueKind == JsonValueKind.Object) { document = parsed; break; }
+                parsed.Dispose();
+            } catch (JsonException) { }
+        }
+        if (document == null) return new ControlAnswer(false, $"The group script gave no answer (exit {exit}).", false);
         using (document) {
             var json = document.RootElement;
             if (json.ValueKind != JsonValueKind.Object || !json.TryGetProperty("ok", out var ok) || ok.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
@@ -692,7 +699,9 @@ public static class LocalHosting {
                     ? new ControlAnswer(true, "Mainland match requested. The Host tab shows the pinned build and progress; the mainland and Gateway stay on their current builds.", true)
                     : new ControlAnswer(false, "The host did not accept a mainland match.", false);
             if (action == "maintenance")
-                return new ControlAnswer(true, "Daily maintenance started: updating the mainland first, then building and handing the other regions over to its running revision. The gateway stays on its port. Its progress shows on the status line.", true);
+                return Bool(json, "accepted")
+                    ? new ControlAnswer(true, "Daily maintenance started: updating the gateway first (when present), then the mainland, then building and handing the other regions over to its running revision. The gateway stays on its port. Its progress shows on the status line.", true)
+                    : new ControlAnswer(false, "The host did not accept daily maintenance.", false);
             if (action is "unlock" or "force-unlock") {
                 var lines = new List<string>();
                 if (json.TryGetProperty("done", out var done) && done.ValueKind == JsonValueKind.Object)
@@ -835,7 +844,20 @@ public static class LocalHosting {
         var revision = Str(last, "revision") is { Length: 40 } full && full.All(Uri.IsHexDigit) ? " onto " + full[..8] : "";
         var day = Str(last, "day") is { } stamp && DailyStamp(stamp + " 00:00") is { } valid ? valid[..10] : "";
         var match = Str(last, "mode") == "match-mainland";
-        if (Bool(maintenance, "running")) return text + (match ? " Matching the mainland" : " Running now") + revision + (phase.Length > 0 ? " (" + phase + ")" : "") + ".";
+        if (Bool(maintenance, "running")) {
+            var details = new List<string>();
+            if (phase.Length > 0) details.Add(phase);
+            static int? Num(JsonElement obj, string key) => obj.TryGetProperty(key, out var val) ? Count(val) : null;
+            if (last.TryGetProperty("progress", out var progress) && progress.ValueKind == JsonValueKind.Object
+                    && Num(progress, "total") is > 0 and var total) {
+                var doneCount = Num(progress, "done") ?? 0;
+                details.Add($"{doneCount}/{total} done");
+                if (Num(progress, "waiting") is > 0 and var waitingCount) details.Add($"{waitingCount} waiting");
+                if (Num(progress, "failed") is > 0 and var failedCount) details.Add($"{failedCount} failed");
+            }
+            if (Str(last, "waiting") is { Length: > 0 } waitReason) details.Add(Short(waitReason));
+            return text + (match ? " Matching the mainland" : " Running now") + revision + (details.Count > 0 ? " (" + string.Join(", ", details) + ")" : "") + ".";
+        }
         if (phase.Length == 0) return text;
         text += (match ? " Last mainland match" : " Last run") + (day.Length > 0 ? " " + day : "") + revision + ": " + phase;
         if (Str(last, "error") is { Length: > 0 } error) text += ": " + Short(error);

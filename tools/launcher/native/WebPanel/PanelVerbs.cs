@@ -97,7 +97,13 @@ public static partial class PanelVerbs {
             ["schema"] = 1,
             ["verbs"] = new JsonArray([.. verbs.Select(each => (JsonNode)new JsonObject { ["verb"] = each.Verb, ["args"] = new JsonArray([.. each.Args.Select(kind => (JsonNode)JsonValue.Create(kind)!)]) })]),
         };
-        File.WriteAllText(path + ".tmp", json.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
-        File.Move(path + ".tmp", path, true);
+        var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try {
+            File.WriteAllText(tmp, json.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            HostSettings.ReplaceFile(tmp, path);
+        } finally {
+            try { if (File.Exists(tmp)) File.Delete(tmp); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
     }
 }
