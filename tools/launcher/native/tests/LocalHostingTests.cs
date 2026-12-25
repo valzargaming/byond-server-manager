@@ -170,7 +170,7 @@ static class LocalHostingTests {
         Write(new { schema = 1, game_directory = game, world = "civ13.dmb", port = 1714, games = new object[] {
             new { id = "ps", name = "Pocket Stronghold", enabled = true, game_directory = game, world = "civ13.dmb", port = 1920 } } });
         host = LocalHosting.Load(launcher)!;
-        Require(host.OtherGames[0].Enabled && LocalHosting.GameLines(host)[1].Contains("nothing was started"), "an enabled other game is reported, not run");
+        Require(host.OtherGames[0].Enabled && LocalHosting.GameLines(host)[1].Contains("Other games row"), "an enabled other game is reported for Other games row, not auto-run");
         started.Clear();
         LocalHosting.Run(host, @"C:\BYOND\bin", _ => false, started.Add);
         Require(started.Count == 1 && started[0].ArgumentList[1] == "1714", "an enabled other game was started");
@@ -189,13 +189,63 @@ static class LocalHostingTests {
             new { id = "kepler-station", name = "Kepler Station", enabled = true, game_directory = game, world = "civ13.dmb", port = 1930 } } });
         host = LocalHosting.Load(launcher)!;
         Require(host.GamesProblem is null && host.OtherGames[0].Enabled &&
-            LocalHosting.GameLines(host)[1].Contains("Kepler Station: marked enabled") &&
-            LocalHosting.GameLines(host)[1].Contains("nothing was started"),
-            "enabled kepler-station was not reported as not run");
+            LocalHosting.GameLines(host)[1].Contains("Kepler Station: enabled") &&
+            LocalHosting.GameLines(host)[1].Contains("Other games row"),
+            "enabled kepler-station was not reported for Other games row");
         started.Clear();
         LocalHosting.Run(host, @"C:\BYOND\bin", _ => false, started.Add);
         Require(started.Count == 1 && started[0].ArgumentList[0] == "civ13.dmb" && started[0].ArgumentList[1] == "1714",
             "enabled kepler-station was auto-started by LocalHosting.Run");
+
+        // Explicit start/stop helpers for Other games.
+        var otherGameDir = Path.Combine(dir, "kepler-other-game");
+        Directory.CreateDirectory(Path.Combine(otherGameDir, "config"));
+        var disabledOther = new HostGame("kepler-station", "Kepler Station", false, otherGameDir, "tgstation.dmb", 1925, null);
+        started.Clear();
+        Require(LocalHosting.StartOtherGame(disabledOther, @"C:\BYOND\bin", _ => false, started.Add).Contains("disabled") && started.Count == 0,
+            "disabled other game must not start");
+        var missingWorldOther = disabledOther with { Enabled = true };
+        Require(LocalHosting.StartOtherGame(missingWorldOther, @"C:\BYOND\bin", _ => false, started.Add).Contains("missing") && started.Count == 0,
+            "other game with missing .dmb must not start");
+        File.WriteAllText(Path.Combine(otherGameDir, "tgstation.dmb"), "");
+        Require(LocalHosting.StartOtherGame(missingWorldOther, @"C:\BYOND\bin", p => p == 1925, started.Add).Contains("already running") && started.Count == 0,
+            "already-running other game must not start twice");
+        var otherDaemon = LocalHosting.DaemonStart(missingWorldOther, @"C:\BYOND\bin");
+        Require(otherDaemon.FileName == Path.Combine(@"C:\BYOND\bin", "dd.exe") && otherDaemon.WorkingDirectory == otherGameDir &&
+            otherDaemon.ArgumentList.SequenceEqual(new[] { "tgstation.dmb", "1925", "-trusted", "-invisible", "-close", "-log", "logs/world.log" }),
+            "DaemonStart(HostGame) argv changed");
+        Require(LocalHosting.StartOtherGame(missingWorldOther, @"C:\BYOND\bin", _ => false, started.Add).StartsWith("Started Kepler Station") &&
+            started.Count == 1 && Directory.Exists(Path.Combine(otherGameDir, "logs")),
+            "enabled other game did not start cleanly");
+        Require(LocalHosting.StopOtherGame(missingWorldOther, _ => false).Contains("not running"),
+            "stopping offline other game should report not running");
+        Require(LocalHosting.StopOtherGame(missingWorldOther, p => p == 1925, (_, _) => throw new Exception("should not send")).Contains("missing or invalid"),
+            "stopping without lifecycle-token.txt must fail safely");
+        File.WriteAllText(Path.Combine(otherGameDir, "config", "lifecycle-token.txt"), "NOT_HEX\n");
+        Require(LocalHosting.StopOtherGame(missingWorldOther, p => p == 1925, (_, _) => throw new Exception("should not send")).Contains("missing or invalid"),
+            "stopping with invalid lifecycle token must fail safely");
+        const string validToken = "0123456789abcdef0123456789abcdef";
+        const string validSession = "fedcba9876543210fedcba9876543210";
+        File.WriteAllText(Path.Combine(otherGameDir, "config", "lifecycle-token.txt"), validToken + "\n");
+        var sentTopics = new List<(int Port, string Query)>();
+        var stopMsg = LocalHosting.StopOtherGame(missingWorldOther, p => p == 1925, (p, q) => {
+            sentTopics.Add((p, q));
+            if (q.Contains("action=status")) return $"{{\"ok\":1,\"session\":\"{validSession}\"}}";
+            if (q.Contains("action=save_shutdown")) return "{\"ok\":1}";
+            return null;
+        });
+        Require(stopMsg.Contains("Requested clean save-and-stop") && sentTopics.Count == 2 &&
+            sentTopics[0].Port == 1925 && sentTopics[0].Query == $"?host_lifecycle=1&token={validToken}&action=status" &&
+            sentTopics[1].Port == 1925 && sentTopics[1].Query.Contains($"action=save_shutdown&session={validSession}&operation=") &&
+            sentTopics[1].Query.EndsWith("&warn=0"),
+            "StopOtherGame did not send status then save_shutdown with session and op: " + stopMsg);
+        var opStart = sentTopics[1].Query.IndexOf("operation=", StringComparison.Ordinal) + "operation=".Length;
+        var opEnd = sentTopics[1].Query.IndexOf('&', opStart);
+        var opId = sentTopics[1].Query[opStart..opEnd];
+        Require(opId.Length == 32 && opId.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f')), "operation id must be 32 lowercase hex");
+        var refusedStop = LocalHosting.StopOtherGame(missingWorldOther, p => p == 1925, (_, q) =>
+            q.Contains("action=status") ? $"{{\"ok\":1,\"session\":\"{validSession}\"}}" : "{\"ok\":0,\"error\":\"refused:busy\"}");
+        Require(refusedStop.Contains("refused stop: refused:busy"), "refused save_shutdown not surfaced: " + refusedStop);
 
         var git = Path.Combine(dir, "git.exe");
         File.WriteAllText(git, "");
