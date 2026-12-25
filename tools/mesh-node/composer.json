@@ -18,7 +18,12 @@
         { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-ram" },
         { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-peripherals" },
         { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-stream" },
-        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-audio" }
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-audio" },
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-jobs" },
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-client-php" },
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-capture" },
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-byond" },
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-network" }
     ],
     "require": {
         "php": "^8.6",
