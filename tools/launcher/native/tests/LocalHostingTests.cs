@@ -611,9 +611,9 @@ static class LocalHostingTests {
         Require(!LocalHosting.ParseGroup("match-mainland", 0, "{\"ok\": true}").Ok,
             "an incomplete host reply cannot claim the match started");
         Require(!LocalHosting.ParseGroup("maintenance", 0, "{\"accepted\": false, \"action\": \"maintenance\", \"ok\": true}").Ok, "rejected maintenance must not report started");
-        using (var running = JsonDocument.Parse("{\"persistent\":true,\"enabled\":true,\"next\":\"2026-11-23 03:00\",\"running\":true,\"last\":{\"phase\":\"handing over\",\"revision\":\"" + new string('b', 40) + "\",\"progress\":{\"total\":4,\"done\":2,\"waiting\":1,\"failed\":1}}}")) {
-            var line = LocalHosting.DescribeMaintenance(running.RootElement);
-            Require(line.Contains("2/4 done") && line.Contains("1 waiting") && line.Contains("1 failed"), "maintenance progress shown: " + line);
+        using (var maintRunning = JsonDocument.Parse("{\"persistent\":true,\"enabled\":true,\"next\":\"2026-11-23 03:00\",\"running\":true,\"last\":{\"phase\":\"handing over\",\"revision\":\"" + new string('b', 40) + "\",\"progress\":{\"total\":4,\"done\":2,\"waiting\":1,\"failed\":1}}}")) {
+            var maintLine = LocalHosting.DescribeMaintenance(maintRunning.RootElement);
+            Require(maintLine.Contains("2/4 done") && maintLine.Contains("1 waiting") && maintLine.Contains("1 failed"), "maintenance progress shown: " + maintLine);
         }
         Require(LocalHosting.ParseGroup("status", 0, "{\"ok\":true,\"regions\":{}}\n{not-json").Ok, "ParseGroup skips trailing non-JSON brace line");
         Require(LocalHosting.ParseGroup("maintenance", 0, "{\"accepted\": true, \"action\": \"maintenance\", \"pid\": 5, \"ok\": true}").Message.StartsWith("Daily maintenance started"),
