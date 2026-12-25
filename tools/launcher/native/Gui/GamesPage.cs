@@ -10,6 +10,7 @@ namespace Civ13.Launcher.Gui;
 // parts of its guide. The host script says what a switch will do before anything changes. Once a game is on, the Host
 // server tab runs it like the main world (its Server row).
 internal sealed partial class LauncherWindow {
+    private TabPage? gamesPage;
     private StatusLine? gamesState;
     private ListView? gamesList;
     private Label? gamesAbout, gamesGuideTitle;
@@ -20,40 +21,53 @@ internal sealed partial class LauncherWindow {
     private Task gamesRefresh = Task.CompletedTask;
 
     private TabPage BuildGamesPage(HostControl control) {
-        var page = new TabPage("Games") { Padding = new Padding(10) };
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1 };
+        var page = gamesPage = new TabPage("Games") { Padding = new Padding(16, 12, 16, 12), BackColor = UiChrome.LightCanvas };
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, BackColor = Color.Transparent };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         void Row(Control row, SizeType size = SizeType.AutoSize) {
             layout.RowStyles.Add(size == SizeType.Percent ? new RowStyle(size, 100) : new RowStyle(size));
             layout.Controls.Add(row);
         }
-        Row(new Label { AutoSize = true, Margin = new Padding(0, 3, 0, 6),
-            Text = "The games this computer can host beside the main world. A game that is switched off stays off, whatever restarts, " +
-                "and keeps its folder, settings and saves." });
-        gamesState = new StatusLine { Margin = new Padding(0, 4, 0, 6) };
-        gamesState.Set(Tone.Idle, Glyph.Arc, "Checking", "");
-        Row(gamesState);
+        Row(UiChrome.PageHeader(this, "Games", "Optional standalone servers beside the main world. Switched-off games keep their folders, settings, and saves."));
 
-        var buttons = new FlowLayoutPanel { AutoSize = true, Margin = new Padding(0) };
-        gamesOn = new Button { Text = "Switch on…", AutoSize = true, Enabled = false, Margin = new Padding(0, 6, 0, 6) };
+        var controlCard = new CardPanel { Dock = DockStyle.Fill, AutoSize = true, Margin = new Padding(0, 0, 0, 8), Padding = new Padding(12, 8, 12, 8) };
+        var controlStack = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, Margin = Padding.Empty, BackColor = Color.Transparent };
+        controlStack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        gamesState = new StatusLine { Margin = new Padding(0, 0, 0, 4) };
+        gamesState.Set(Tone.Idle, Glyph.Arc, "Checking", "");
+        controlStack.Controls.Add(gamesState);
+
+        var buttons = new FlowLayoutPanel { AutoSize = true, Margin = Padding.Empty, BackColor = Color.Transparent };
+        gamesOn = new Button { Text = "Switch on…", AutoSize = true, Enabled = false, Margin = new Padding(0, 4, 6, 2) };
+        UiChrome.MakePrimary(gamesOn);
         gamesOn.Click += async (_, _) => await SwitchGame(control, true);
-        gamesOff = new Button { Text = "Switch off…", AutoSize = true, Enabled = false, Margin = new Padding(8, 6, 0, 6) };
+        gamesOff = new Button { Text = "Switch off…", AutoSize = true, Enabled = false, Margin = new Padding(0, 4, 6, 2) };
         gamesOff.Click += async (_, _) => await SwitchGame(control, false);
-        gamesShow = new Button { Text = "Show on Host server", AutoSize = true, Enabled = false, Margin = new Padding(8, 6, 0, 6) };
+        gamesShow = new Button { Text = "Show on Host server", AutoSize = true, Enabled = false, Margin = new Padding(0, 4, 0, 2) };
         gamesShow.Click += (_, _) => ShowGameServer();
         buttons.Controls.AddRange([gamesOn, gamesOff, gamesShow]);
-        Row(buttons);
+        controlStack.Controls.Add(buttons);
+        controlCard.Controls.Add(controlStack);
+        Row(controlCard);
 
         gamesList = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, MultiSelect = false,
-            HideSelection = false, HeaderStyle = ColumnHeaderStyle.Nonclickable, UseCompatibleStateImageBehavior = false, ShowItemToolTips = true };
+            HideSelection = false, HeaderStyle = ColumnHeaderStyle.Nonclickable, UseCompatibleStateImageBehavior = false, ShowItemToolTips = true, BorderStyle = BorderStyle.None };
         foreach (var (title, width) in new[] { ("Game", 200), ("Switch", 90), ("State", 110), ("Port", 60), ("Players", 60), ("Needs you", 330) })
             gamesList.Columns.Add(title, width);
+        gamesList.ClientSizeChanged += (_, _) => {
+            if (gamesList.Columns.Count == 0) return;
+            var used = 0;
+            for (var i = 0; i < gamesList.Columns.Count - 1; i++) used += gamesList.Columns[i].Width;
+            gamesList.Columns[^1].Width = Math.Max(120, gamesList.ClientSize.Width - used);
+        };
         gamesList.SelectedIndexChanged += (_, _) => {
             if (gamesFilling) return;
             gamesSelected = SelectedGame()?.Id ?? gamesSelected;
             UpdateGamesButtons();
         };
-        Row(gamesList, SizeType.Percent);
+        var listCard = new CardPanel { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 6), Padding = new Padding(1) };
+        listCard.Controls.Add(gamesList);
+        Row(listCard, SizeType.Percent);
 
         gamesAbout = new Label { AutoSize = true, Margin = new Padding(0, 8, 0, 4), UseMnemonic = false };
         Row(gamesAbout);
@@ -98,6 +112,7 @@ internal sealed partial class LauncherWindow {
         if (!gamesBusy) {
             var (tone, glyph, pill) = GamesLook(games);
             gamesState?.Set(tone, glyph, pill, games.Describe());
+            if (gamesPage != null) navRail.SetStatus(gamesPage, tone);
         }
         FillGamesList();
         UpdateGamesButtons();
