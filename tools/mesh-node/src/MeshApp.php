@@ -47,7 +47,13 @@ final class MeshApp
     private const int STORAGE_CHUNK_SIZE = 65536;
     private const int MAX_QUEUED_ACTIONS = 1024;
     private const int MAX_QUEUED_BUILDS = 256;
+    private const int MAX_BUILD_LOG_LINES = 200;
+    private const int DEFAULT_BUILD_LOG_LIMIT = 50;
+    private const int MAX_BUILD_LOG_LINE_BYTES = 1024;
     private const int MAX_DELEGATED_FEATURES = 16;
+    private const string JOB_MANAGER_CLASS = 'Valgorithms\\Rigmesh\\Jobs\\JobManager';
+    private const array BUILD_TERMINAL_STATES = ['succeeded', 'failed', 'canceled', 'timed_out'];
+    private const array BUILD_ALL_STATES = ['queued', 'running', 'succeeded', 'failed', 'canceled', 'timed_out'];
     private const array FORBIDDEN_FLAGS = [
         '--config', '--store', '--peer-store', '--peer-url', '--peer-token-file',
         '--root', '--force', '--skip-countdown', '--unsaved',
@@ -55,6 +61,7 @@ final class MeshApp
     private const string PEER_ID_PATTERN = '/^[A-Za-z0-9._-]{1,64}$/D';
     private const string REGION_ID_PATTERN = '/^[A-Za-z0-9._-]{1,64}$/D';
     private const string BUILD_ID_PATTERN = '/^[A-Za-z0-9._-]{1,64}$/D';
+    private const string JOB_ID_PATTERN = '/^[A-Za-z0-9._-]{1,64}$/D';
     private const string FEATURE_PATTERN = '/^[A-Za-z0-9._-]{1,64}$/D';
     private const string MARKER_NAME_PATTERN = '/^[A-Za-z0-9._-]{1,128}$/D';
     private const string REQUEST_ID_PATTERN = '/^[A-Za-z0-9._-]{1,128}$/D';
@@ -80,8 +87,24 @@ final class MeshApp
 
     /** @var list<array<string, mixed>> */
     private array $queue = [];
-    /** @var list<array<string, mixed>> */
-    private array $buildQueue = [];
+    /**
+     * In-memory fallback store for build jobs when no Rigmesh JobManager is attached.
+     *
+     * @var array<string, array{
+     *   job_id: string,
+     *   project: string,
+     *   target: string,
+     *   state: string,
+     *   artifacts_scope: string,
+     *   source_peer_id: string,
+     *   updated_at_unix: int,
+     *   error_summary: ?string,
+     *   logs: list<string>,
+     *   logs_dropped: int,
+     *   provenance: string
+     * }>
+     */
+    private array $queuedBuildJobs = [];
     /** @var list<array{deferred: Deferred<Frame>, timer: TimerInterface}> */
     private array $waiters = [];
     /** @var array<string, array{deferred: Deferred<Frame>, timer: TimerInterface, is_status?: bool}> */
@@ -177,6 +200,9 @@ final class MeshApp
         $node->registerIpcOp('bsm.panel.action', $app->panelActionIpc(...));
         $node->registerIpcOp('bsm.storage.sync', $app->storageSyncIpc(...));
         $node->registerIpcOp('bsm.build.delegate', $app->buildDelegateIpc(...));
+        $node->registerIpcOp('bsm.build.status', $app->buildStatusIpc(...));
+        $node->registerIpcOp('bsm.build.logs', $app->buildLogsIpc(...));
+        $node->registerIpcOp('bsm.build.cancel', $app->buildCancelIpc(...));
         $node->registerIpcOp('bsm.delegate', $app->delegateIpc(...));
         $node->registerIpcOp('bsm.pair.begin', $app->pairBegin(...));
         $node->registerIpcOp('bsm.pair.accept', $app->pairAccept(...));
@@ -192,6 +218,9 @@ final class MeshApp
         $node->registerNetworkOp('bsm.panel.action', CapabilityScope::Lifecycle, $app->panelActionNetwork(...));
         $node->registerNetworkOp('bsm.storage.sync', CapabilityScope::Control, $app->storageSyncNetwork(...));
         $node->registerNetworkOp('bsm.build.delegate', CapabilityScope::Control, $app->buildDelegateNetwork(...));
+        $node->registerNetworkOp('bsm.build.status', CapabilityScope::Observe, $app->buildStatusNetwork(...));
+        $node->registerNetworkOp('bsm.build.logs', CapabilityScope::Observe, $app->buildLogsNetwork(...));
+        $node->registerNetworkOp('bsm.build.cancel', CapabilityScope::Control, $app->buildCancelNetwork(...));
         $node->registerNetworkOp('bsm.delegate', CapabilityScope::Control, $app->delegateNetwork(...));
         $node->registerNetworkOp('bsm.invoke', self::resolveInvokeScope(...), $app->invokeNetwork(...));
         $node->onStop($app->shutdown(...));
@@ -326,6 +355,9 @@ final class MeshApp
      *   online: true,
      *   free_cores: ?float,
      *   logical_cores: ?int,
+     *   cpu_utilization_pct: ?float,
+     *   thermal_celsius: ?float,
+     *   battery_pct: ?int,
      *   free_memory_mb: ?float,
      *   total_memory_mb: ?float,
      *   free_disk_mb: ?float,
@@ -342,6 +374,9 @@ final class MeshApp
             ? $raw['logical_cores']
             : null;
         $freeCores = self::sanitizeNonNegativeFloat($raw['free_cores'] ?? null, 2);
+        $cpuUtilizationPct = self::sanitizeBoundedFloat($raw['cpu_utilization_pct'] ?? null, 0.0, 100.0, 1);
+        $thermalCelsius = self::sanitizeBoundedFloat($raw['thermal_celsius'] ?? null, -50.0, 200.0, 1);
+        $batteryPct = self::sanitizeBoundedInt($raw['battery_pct'] ?? null, 0, 100);
         $freeMemoryMb = self::sanitizeNonNegativeFloat($raw['free_memory_mb'] ?? null, 1);
         $totalMemoryMb = self::sanitizeNonNegativeFloat($raw['total_memory_mb'] ?? null, 1);
         $freeDiskMb = self::sanitizeNonNegativeFloat($raw['free_disk_mb'] ?? null, 1);
@@ -384,6 +419,9 @@ final class MeshApp
             'online' => true,
             'free_cores' => $freeCores,
             'logical_cores' => $logicalCores,
+            'cpu_utilization_pct' => $cpuUtilizationPct,
+            'thermal_celsius' => $thermalCelsius,
+            'battery_pct' => $batteryPct,
             'free_memory_mb' => $freeMemoryMb,
             'total_memory_mb' => $totalMemoryMb,
             'free_disk_mb' => $freeDiskMb,
@@ -405,6 +443,28 @@ final class MeshApp
         }
 
         return round($float, $precision);
+    }
+
+    private static function sanitizeBoundedFloat(mixed $value, float $min, float $max, int $precision): ?float
+    {
+        if (!is_int($value) && !is_float($value)) {
+            return null;
+        }
+        $float = (float) $value;
+        if (!is_finite($float) || $float < $min || $float > $max) {
+            return null;
+        }
+
+        return round($float, $precision);
+    }
+
+    private static function sanitizeBoundedInt(mixed $value, int $min, int $max): ?int
+    {
+        if (!is_int($value) || $value < $min || $value > $max) {
+            return null;
+        }
+
+        return $value;
     }
 
     /**
@@ -1366,6 +1426,18 @@ final class MeshApp
                     'source_peer_id' => $sourcePeerId,
                 ]);
             } catch (Throwable $e) {
+                $err = PrivacySanitizer::sanitizeString($e->getMessage());
+                $this->recordBuildJob(
+                    jobId: $jobId,
+                    project: $validated['project'],
+                    target: $validated['target'],
+                    sourcePeerId: $sourcePeerId,
+                    state: 'failed',
+                    provenance: 'untested',
+                    errorSummary: $err,
+                    logs: ['Build handler failed: ' . $err],
+                );
+
                 return [
                     'ok' => false,
                     'job_id' => $jobId,
@@ -1374,14 +1446,14 @@ final class MeshApp
                     'status' => 'queued',
                     'artifacts_scope' => 'builds',
                     'provenance' => 'untested',
-                    'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+                    'error' => $err,
                 ];
             }
             if (!is_array($raw)) {
                 return ['error' => 'invalid build delegate handler result'];
             }
             $returnedJobId = $raw['job_id'] ?? $jobId;
-            if (!is_string($returnedJobId) || preg_match(self::REQUEST_ID_PATTERN, $returnedJobId) !== 1) {
+            if (!is_string($returnedJobId) || $returnedJobId === '.' || str_contains($returnedJobId, '..') || preg_match(self::JOB_ID_PATTERN, $returnedJobId) !== 1) {
                 $returnedJobId = $jobId;
             }
             $status = $raw['status'] ?? (($raw['ok'] ?? false) ? 'completed' : 'queued');
@@ -1391,8 +1463,43 @@ final class MeshApp
             $provenance = is_string($raw['provenance'] ?? null) && in_array($raw['provenance'], self::ALLOWED_PROVENANCES, true)
                 ? $raw['provenance']
                 : 'untested';
+            $errorSummary = is_string($raw['error'] ?? null) && $raw['error'] !== ''
+                ? self::sanitizeBuildError($raw['error'])
+                : null;
+            $ok = (bool) ($raw['ok'] ?? false);
+            $jobState = $ok
+                ? ($status === 'completed' ? 'succeeded' : 'queued')
+                : 'failed';
+            $logs = [];
+            if (is_array($raw['logs'] ?? null)) {
+                foreach ($raw['logs'] as $line) {
+                    if (is_string($line)) {
+                        $clean = self::sanitizeBuildLogLine($line);
+                        if ($clean !== '') {
+                            $logs[] = $clean;
+                        }
+                    }
+                }
+            }
+            if ($logs === []) {
+                $logs[] = $jobState === 'succeeded'
+                    ? "Build completed: {$validated['project']} ({$validated['target']})"
+                    : ($jobState === 'failed'
+                        ? 'Build failed: ' . ($errorSummary ?? 'handler returned failure')
+                        : "Queued build: {$validated['project']} ({$validated['target']})");
+            }
+            $this->recordBuildJob(
+                jobId: $returnedJobId,
+                project: $validated['project'],
+                target: $validated['target'],
+                sourcePeerId: $sourcePeerId,
+                state: $jobState,
+                provenance: $provenance,
+                errorSummary: $errorSummary,
+                logs: $logs,
+            );
             $result = [
-                'ok' => (bool) ($raw['ok'] ?? false),
+                'ok' => $ok,
                 'job_id' => $returnedJobId,
                 'project' => $validated['project'],
                 'target' => $validated['target'],
@@ -1400,24 +1507,23 @@ final class MeshApp
                 'artifacts_scope' => 'builds',
                 'provenance' => $provenance,
             ];
-            if (is_string($raw['error'] ?? null) && $raw['error'] !== '') {
-                $result['error'] = PrivacySanitizer::sanitizeString($raw['error']);
+            if ($errorSummary !== null) {
+                $result['error'] = $errorSummary;
             }
 
             return $result;
         }
 
-        if (count($this->buildQueue) >= self::MAX_QUEUED_BUILDS) {
-            array_shift($this->buildQueue);
-        }
-        $this->buildQueue[] = [
-            'job_id' => $jobId,
-            'project' => $validated['project'],
-            'target' => $validated['target'],
-            'artifacts_scope' => 'builds',
-            'source_peer_id' => $sourcePeerId,
-            'queued_unix' => time(),
-        ];
+        $this->recordBuildJob(
+            jobId: $jobId,
+            project: $validated['project'],
+            target: $validated['target'],
+            sourcePeerId: $sourcePeerId,
+            state: 'queued',
+            provenance: 'untested',
+            errorSummary: null,
+            logs: ["Queued build: {$validated['project']} ({$validated['target']})"],
+        );
 
         return [
             'ok' => true,
@@ -1428,6 +1534,525 @@ final class MeshApp
             'artifacts_scope' => 'builds',
             'provenance' => 'untested',
         ];
+    }
+
+    /**
+     * Local or remote build job status lookup (`bsm.build.status`).
+     *
+     * @return PromiseInterface<Frame>
+     */
+    public function buildStatusIpc(Frame $request): PromiseInterface
+    {
+        try {
+            $jobId = self::validateJobId($request->header['job_id'] ?? null);
+        } catch (InvalidArgumentException $e) {
+            return resolve(new Frame(['ok' => false, 'error' => $e->getMessage()]));
+        }
+
+        $peerId = $request->header['peer'] ?? null;
+        if ($peerId !== null && $peerId !== '' && $peerId !== $this->node->identity->peerId) {
+            return $this->forwardBuildPeerRequest($peerId, [
+                'op' => 'bsm.build.status',
+                'job_id' => $jobId,
+            ], $request->header['timeout_ms'] ?? null);
+        }
+
+        return resolve(new Frame($this->executeBuildStatus($jobId)));
+    }
+
+    /**
+     * Inbound R3 network handler for `bsm.build.status` (scope: `observe`).
+     */
+    public function buildStatusNetwork(Frame $frame, string $remotePeerId): Frame
+    {
+        $peer = $this->node->trustStore->get($remotePeerId);
+        if ($peer === null || $peer->revoked || $peer->isExpired()) {
+            return new Frame(['ok' => false, 'error' => 'untrusted peer']);
+        }
+        if (!in_array(CapabilityScope::Observe, $peer->grantedScopes, true)) {
+            return new Frame(['ok' => false, 'error' => 'missing observe scope']);
+        }
+        $this->lastSeen[$remotePeerId] = time();
+
+        try {
+            $jobId = self::validateJobId($frame->header['job_id'] ?? null);
+        } catch (InvalidArgumentException $e) {
+            return new Frame(['ok' => false, 'error' => $e->getMessage()]);
+        }
+
+        return new Frame($this->executeBuildStatus($jobId));
+    }
+
+    /**
+     * Local or remote bounded build job logs lookup (`bsm.build.logs`).
+     *
+     * @return PromiseInterface<Frame>
+     */
+    public function buildLogsIpc(Frame $request): PromiseInterface
+    {
+        try {
+            $jobId = self::validateJobId($request->header['job_id'] ?? null);
+            $limit = self::validateBuildLogLimit($request->header['limit'] ?? null);
+        } catch (InvalidArgumentException $e) {
+            return resolve(new Frame(['ok' => false, 'error' => $e->getMessage()]));
+        }
+
+        $peerId = $request->header['peer'] ?? null;
+        if ($peerId !== null && $peerId !== '' && $peerId !== $this->node->identity->peerId) {
+            return $this->forwardBuildPeerRequest($peerId, [
+                'op' => 'bsm.build.logs',
+                'job_id' => $jobId,
+                'limit' => $limit,
+            ], $request->header['timeout_ms'] ?? null);
+        }
+
+        return resolve(new Frame($this->executeBuildLogs($jobId, $limit)));
+    }
+
+    /**
+     * Inbound R3 network handler for `bsm.build.logs` (scope: `observe`).
+     */
+    public function buildLogsNetwork(Frame $frame, string $remotePeerId): Frame
+    {
+        $peer = $this->node->trustStore->get($remotePeerId);
+        if ($peer === null || $peer->revoked || $peer->isExpired()) {
+            return new Frame(['ok' => false, 'error' => 'untrusted peer']);
+        }
+        if (!in_array(CapabilityScope::Observe, $peer->grantedScopes, true)) {
+            return new Frame(['ok' => false, 'error' => 'missing observe scope']);
+        }
+        $this->lastSeen[$remotePeerId] = time();
+
+        try {
+            $jobId = self::validateJobId($frame->header['job_id'] ?? null);
+            $limit = self::validateBuildLogLimit($frame->header['limit'] ?? null);
+        } catch (InvalidArgumentException $e) {
+            return new Frame(['ok' => false, 'error' => $e->getMessage()]);
+        }
+
+        return new Frame($this->executeBuildLogs($jobId, $limit));
+    }
+
+    /**
+     * Local or remote build job cancellation (`bsm.build.cancel`).
+     *
+     * @return PromiseInterface<Frame>
+     */
+    public function buildCancelIpc(Frame $request): PromiseInterface
+    {
+        try {
+            $jobId = self::validateJobId($request->header['job_id'] ?? null);
+        } catch (InvalidArgumentException $e) {
+            return resolve(new Frame(['ok' => false, 'error' => $e->getMessage()]));
+        }
+
+        $peerId = $request->header['peer'] ?? null;
+        if ($peerId !== null && $peerId !== '' && $peerId !== $this->node->identity->peerId) {
+            return $this->forwardBuildPeerRequest($peerId, [
+                'op' => 'bsm.build.cancel',
+                'job_id' => $jobId,
+            ], $request->header['timeout_ms'] ?? null);
+        }
+
+        return resolve(new Frame($this->executeBuildCancel($jobId)));
+    }
+
+    /**
+     * Inbound R3 network handler for `bsm.build.cancel` (scope: `control`).
+     */
+    public function buildCancelNetwork(Frame $frame, string $remotePeerId): Frame
+    {
+        $peer = $this->node->trustStore->get($remotePeerId);
+        if ($peer === null || $peer->revoked || $peer->isExpired()) {
+            return new Frame(['ok' => false, 'error' => 'untrusted peer']);
+        }
+        if (!in_array(CapabilityScope::Control, $peer->grantedScopes, true)) {
+            return new Frame(['ok' => false, 'error' => 'missing control scope']);
+        }
+        $this->lastSeen[$remotePeerId] = time();
+
+        try {
+            $jobId = self::validateJobId($frame->header['job_id'] ?? null);
+        } catch (InvalidArgumentException $e) {
+            return new Frame(['ok' => false, 'error' => $e->getMessage()]);
+        }
+
+        return new Frame($this->executeBuildCancel($jobId));
+    }
+
+    /**
+     * @param array<string, mixed> $wireHeader
+     * @return PromiseInterface<Frame>
+     */
+    private function forwardBuildPeerRequest(mixed $peerId, array $wireHeader, mixed $rawTimeoutMs): PromiseInterface
+    {
+        if (!is_string($peerId) || preg_match(self::PEER_ID_PATTERN, $peerId) !== 1 || str_contains($peerId, '..')) {
+            return resolve(new Frame(['ok' => false, 'error' => 'invalid peer id']));
+        }
+        $peer = $this->node->trustStore->get($peerId);
+        if ($peer === null || $peer->revoked || $peer->isExpired()) {
+            return resolve(new Frame(['ok' => false, 'error' => 'peer is not trusted or has been revoked']));
+        }
+        $endpoints = $this->currentEndpoints();
+        if (!isset($endpoints[$peerId])) {
+            return resolve(new Frame(['ok' => false, 'error' => 'no endpoint configured for peer ' . $peerId]));
+        }
+        $timeoutMs = is_int($rawTimeoutMs) ? max(1000, min(30_000, $rawTimeoutMs)) : 5_000;
+
+        $client = new TcpTransportClient(
+            'tcp://' . $endpoints[$peerId],
+            $this->node->identity,
+            $this->node->trustStore,
+            $timeoutMs / 1000.0,
+            $this->node->loop,
+        );
+
+        return $client->sendFrame(new Frame($wireHeader))->then(
+            function (Frame $reply) use ($peerId): Frame {
+                $this->lastSeen[$peerId] = time();
+
+                return $reply;
+            },
+            static fn (Throwable $e): Frame => new Frame([
+                'ok' => false,
+                'timed_out' => str_contains(strtolower($e->getMessage()), 'timed out'),
+                'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+            ]),
+        );
+    }
+
+    private function resolveJobManager(): ?object
+    {
+        if (!class_exists(self::JOB_MANAGER_CLASS) || !method_exists($this->node, 'jobManager')) {
+            return null;
+        }
+        $manager = $this->node->jobManager();
+
+        return is_object($manager) && is_a($manager, self::JOB_MANAGER_CLASS) ? $manager : null;
+    }
+
+    /**
+     * @param list<string> $logs
+     */
+    private function recordBuildJob(
+        string $jobId,
+        string $project,
+        string $target,
+        string $sourcePeerId,
+        string $state,
+        string $provenance,
+        ?string $errorSummary,
+        array $logs,
+    ): void {
+        $now = time();
+        $cleanLogs = [];
+        foreach ($logs as $line) {
+            $clean = self::sanitizeBuildLogLine($line);
+            if ($clean !== '') {
+                $cleanLogs[] = $clean;
+            }
+        }
+        $cleanError = $errorSummary !== null ? self::sanitizeBuildError($errorSummary) : null;
+        $safeState = in_array($state, self::BUILD_ALL_STATES, true) ? $state : 'queued';
+        $safeProv = in_array($provenance, self::ALLOWED_PROVENANCES, true) ? $provenance : 'untested';
+
+        $manager = $this->resolveJobManager();
+        if ($manager !== null) {
+            $workloadId = substr("bsm.build:{$project}:{$target}", 0, 128);
+            $manager->submit(
+                workloadId: $workloadId,
+                params: [
+                    'project' => $project,
+                    'target' => $target,
+                    'artifacts_scope' => 'builds',
+                ],
+                jobId: $jobId,
+                submittedByPeer: $sourcePeerId,
+                initialLog: $cleanLogs[0] ?? null,
+                provenance: $safeProv,
+                nowUnix: $now,
+            );
+            for ($i = 1, $n = count($cleanLogs); $i < $n; $i++) {
+                $manager->appendLog($jobId, $cleanLogs[$i], $safeState === 'failed' ? 'error' : 'info', $now);
+            }
+            if ($safeState === 'succeeded') {
+                $manager->complete($jobId, ['project' => $project, 'target' => $target, 'artifacts_scope' => 'builds'], $now);
+            } elseif ($safeState === 'failed') {
+                $manager->fail($jobId, $cleanError ?? 'build failed', $now);
+            } elseif ($safeState === 'running') {
+                $manager->start($jobId, $this->node->identity->peerId, $now);
+            } elseif ($safeState === 'canceled') {
+                $manager->cancel($jobId, $cleanError ?? 'canceled', $now);
+            }
+
+            return;
+        }
+
+        $this->pruneQueuedBuildJobs();
+        $dropped = 0;
+        if (count($cleanLogs) > self::MAX_BUILD_LOG_LINES) {
+            $dropped = count($cleanLogs) - self::MAX_BUILD_LOG_LINES;
+            $cleanLogs = array_slice($cleanLogs, -self::MAX_BUILD_LOG_LINES);
+        }
+        $this->queuedBuildJobs[$jobId] = [
+            'job_id' => $jobId,
+            'project' => $project,
+            'target' => $target,
+            'state' => $safeState,
+            'artifacts_scope' => 'builds',
+            'source_peer_id' => $sourcePeerId,
+            'updated_at_unix' => $now,
+            'error_summary' => $cleanError,
+            'logs' => $cleanLogs,
+            'logs_dropped' => $dropped,
+            'provenance' => $safeProv,
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function executeBuildStatus(string $jobId): array
+    {
+        $manager = $this->resolveJobManager();
+        if ($manager !== null) {
+            $summary = $manager->status($jobId);
+            if (!is_array($summary) || !self::isBuildJobSummary($summary)) {
+                return ['ok' => false, 'job_id' => $jobId, 'error' => 'unknown build job_id'];
+            }
+            $params = is_array($summary['params'] ?? null) ? $summary['params'] : [];
+            $state = is_string($summary['state'] ?? null) && in_array($summary['state'], self::BUILD_ALL_STATES, true)
+                ? $summary['state']
+                : 'queued';
+            $prov = is_string($summary['provenance'] ?? null) && in_array($summary['provenance'], self::ALLOWED_PROVENANCES, true)
+                ? $summary['provenance']
+                : 'untested';
+            $reply = [
+                'ok' => true,
+                'job_id' => (string) $summary['job_id'],
+                'project' => (string) $params['project'],
+                'target' => (string) $params['target'],
+                'state' => $state,
+                'artifacts_scope' => 'builds',
+                'updated_at_unix' => is_int($summary['updated_at_unix'] ?? null) ? $summary['updated_at_unix'] : time(),
+                'provenance' => $prov,
+            ];
+            $errorSummary = is_string($summary['error'] ?? null) ? self::sanitizeBuildError($summary['error']) : null;
+            if ($errorSummary !== null) {
+                $reply['error_summary'] = $errorSummary;
+            }
+
+            return $reply;
+        }
+
+        if (!isset($this->queuedBuildJobs[$jobId])) {
+            return ['ok' => false, 'job_id' => $jobId, 'error' => 'unknown build job_id'];
+        }
+        $job = $this->queuedBuildJobs[$jobId];
+        $reply = [
+            'ok' => true,
+            'job_id' => $job['job_id'],
+            'project' => $job['project'],
+            'target' => $job['target'],
+            'state' => $job['state'],
+            'artifacts_scope' => 'builds',
+            'updated_at_unix' => $job['updated_at_unix'],
+            'provenance' => $job['provenance'],
+        ];
+        if ($job['error_summary'] !== null) {
+            $reply['error_summary'] = $job['error_summary'];
+        }
+
+        return $reply;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function executeBuildLogs(string $jobId, int $limit): array
+    {
+        $manager = $this->resolveJobManager();
+        if ($manager !== null) {
+            $summary = $manager->status($jobId);
+            if (!is_array($summary) || !self::isBuildJobSummary($summary)) {
+                return ['ok' => false, 'job_id' => $jobId, 'error' => 'unknown build job_id'];
+            }
+            $logCount = is_int($summary['log_count'] ?? null) && $summary['log_count'] >= 0 ? $summary['log_count'] : 0;
+            $offset = max(0, $logCount - $limit);
+            $rawLogs = $manager->logs($jobId, $limit, $offset);
+            $lines = [];
+            foreach (is_array($rawLogs['lines'] ?? null) ? $rawLogs['lines'] : [] as $entry) {
+                if (is_array($entry) && is_string($entry['message'] ?? null)) {
+                    $lines[] = self::sanitizeBuildLogLine($entry['message']);
+                } elseif (is_string($entry)) {
+                    $lines[] = self::sanitizeBuildLogLine($entry);
+                }
+            }
+            $retained = is_int($rawLogs['total_retained'] ?? null) ? $rawLogs['total_retained'] : count($lines);
+            $dropped = is_int($rawLogs['dropped_count'] ?? null) ? $rawLogs['dropped_count'] : 0;
+            $state = is_string($rawLogs['state'] ?? null) && in_array($rawLogs['state'], self::BUILD_ALL_STATES, true)
+                ? $rawLogs['state']
+                : 'queued';
+
+            return [
+                'ok' => true,
+                'job_id' => $jobId,
+                'state' => $state,
+                'lines' => $lines,
+                'truncated' => $dropped > 0 || $retained > count($lines),
+            ];
+        }
+
+        if (!isset($this->queuedBuildJobs[$jobId])) {
+            return ['ok' => false, 'job_id' => $jobId, 'error' => 'unknown build job_id'];
+        }
+        $job = $this->queuedBuildJobs[$jobId];
+        $all = $job['logs'];
+        $slice = count($all) > $limit ? array_slice($all, -$limit) : $all;
+        $lines = array_map(static fn (string $line): string => self::sanitizeBuildLogLine($line), $slice);
+
+        return [
+            'ok' => true,
+            'job_id' => $jobId,
+            'state' => $job['state'],
+            'lines' => $lines,
+            'truncated' => $job['logs_dropped'] > 0 || count($all) > count($lines),
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function executeBuildCancel(string $jobId): array
+    {
+        $manager = $this->resolveJobManager();
+        if ($manager !== null) {
+            $summary = $manager->status($jobId);
+            if (!is_array($summary) || !self::isBuildJobSummary($summary)) {
+                return ['ok' => false, 'job_id' => $jobId, 'error' => 'unknown build job_id'];
+            }
+            $result = $manager->cancel($jobId, 'canceled', time());
+            $state = is_string($result['state'] ?? null) && in_array($result['state'], self::BUILD_ALL_STATES, true)
+                ? $result['state']
+                : 'canceled';
+            $canceled = !((bool) ($result['already_terminal'] ?? false));
+
+            return [
+                'ok' => true,
+                'job_id' => $jobId,
+                'state' => $state,
+                'canceled' => $canceled,
+            ];
+        }
+
+        if (!isset($this->queuedBuildJobs[$jobId])) {
+            return ['ok' => false, 'job_id' => $jobId, 'error' => 'unknown build job_id'];
+        }
+        $job = &$this->queuedBuildJobs[$jobId];
+        if (in_array($job['state'], self::BUILD_TERMINAL_STATES, true)) {
+            return [
+                'ok' => true,
+                'job_id' => $jobId,
+                'state' => $job['state'],
+                'canceled' => false,
+            ];
+        }
+        $job['state'] = 'canceled';
+        $job['updated_at_unix'] = time();
+        $job['logs'][] = 'Canceled: canceled';
+        while (count($job['logs']) > self::MAX_BUILD_LOG_LINES) {
+            array_shift($job['logs']);
+            $job['logs_dropped']++;
+        }
+
+        return [
+            'ok' => true,
+            'job_id' => $jobId,
+            'state' => 'canceled',
+            'canceled' => true,
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $summary
+     */
+    private static function isBuildJobSummary(array $summary): bool
+    {
+        $params = $summary['params'] ?? null;
+
+        return is_array($params)
+            && ($params['artifacts_scope'] ?? null) === 'builds'
+            && is_string($params['project'] ?? null)
+            && is_string($params['target'] ?? null);
+    }
+
+    private function pruneQueuedBuildJobs(): void
+    {
+        while (count($this->queuedBuildJobs) >= self::MAX_QUEUED_BUILDS) {
+            $dropId = null;
+            foreach ($this->queuedBuildJobs as $id => $entry) {
+                if (in_array($entry['state'], self::BUILD_TERMINAL_STATES, true)) {
+                    $dropId = $id;
+                    break;
+                }
+            }
+            if ($dropId === null) {
+                $dropId = array_key_first($this->queuedBuildJobs);
+            }
+            if ($dropId === null) {
+                break;
+            }
+            unset($this->queuedBuildJobs[$dropId]);
+        }
+    }
+
+    private static function validateJobId(mixed $raw): string
+    {
+        if (!is_string($raw) || $raw === '.' || str_contains($raw, '..') || preg_match(self::JOB_ID_PATTERN, $raw) !== 1) {
+            throw new InvalidArgumentException('invalid job_id');
+        }
+
+        return $raw;
+    }
+
+    private static function validateBuildLogLimit(mixed $raw): int
+    {
+        if ($raw === null) {
+            return self::DEFAULT_BUILD_LOG_LIMIT;
+        }
+        if (!is_int($raw)) {
+            throw new InvalidArgumentException('limit must be an integer');
+        }
+
+        return max(1, min(self::MAX_BUILD_LOG_LINES, $raw));
+    }
+
+    private static function sanitizeBuildLogLine(string $line): string
+    {
+        $sanitized = PrivacySanitizer::sanitizeString($line);
+        $stripped = preg_replace('/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/', '', $sanitized);
+        if (!is_string($stripped)) {
+            return '';
+        }
+        $singleLine = trim(str_replace(["\r\n", "\r", "\n"], ' ', $stripped));
+
+        return substr($singleLine, 0, self::MAX_BUILD_LOG_LINE_BYTES);
+    }
+
+    private static function sanitizeBuildError(string $error): ?string
+    {
+        $sanitized = PrivacySanitizer::sanitizeString($error);
+        $normalized = str_replace(["\r\n", "\r", "\n"], ' ', $sanitized);
+        $stripped = preg_replace('/[\x00-\x1f\x7f]/', '', $normalized);
+        if (!is_string($stripped)) {
+            return null;
+        }
+        $trimmed = trim((string) preg_replace('/\s+/', ' ', $stripped));
+        if ($trimmed === '') {
+            return null;
+        }
+
+        return substr($trimmed, 0, 256);
     }
 
     /**
@@ -2242,7 +2867,7 @@ final class MeshApp
         $this->tunnels->closeAll();
         $this->tunnelSpecs = [];
         $this->queue = [];
-        $this->buildQueue = [];
+        $this->queuedBuildJobs = [];
         $this->queuedActions = [];
 
         $waiters = $this->waiters;

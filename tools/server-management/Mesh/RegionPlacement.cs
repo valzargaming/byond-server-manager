@@ -11,7 +11,10 @@ public sealed record MeshHostMetrics(
     double? FreeCores,
     double? FreeMemoryMb,
     double? FreeDiskMb,
-    IReadOnlySet<int> UsedPorts);
+    IReadOnlySet<int> UsedPorts,
+    double? CpuUtilizationPct = null,
+    double? ThermalCelsius = null,
+    int? BatteryPct = null);
 
 public sealed record RegionDemand(
     string RegionId,

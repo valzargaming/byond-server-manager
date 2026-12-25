@@ -303,6 +303,9 @@ final class MeshAppTest extends TestCase
 
     public function testMetricsOverLoopbackIpcAndFeatures(): void
     {
+        if (class_exists(\Valgorithms\Rigmesh\System\HostMetrics::class) && method_exists(\Valgorithms\Rigmesh\System\HostMetrics::class, 'resetCpuBaseline')) {
+            \Valgorithms\Rigmesh\System\HostMetrics::resetCpuBaseline();
+        }
         $state = $this->tempDir();
         $pState = new PersistentNodeState($state);
         $pState->saveVerifiedFeatures(['avx2', 'nvenc']);
@@ -319,6 +322,9 @@ final class MeshAppTest extends TestCase
         self::assertSame($node->identity->peerId, $reply->header['peer_id']);
         self::assertTrue($reply->header['online'] ?? false);
         self::assertArrayHasKey('free_cores', $reply->header);
+        self::assertArrayHasKey('cpu_utilization_pct', $reply->header);
+        self::assertArrayHasKey('thermal_celsius', $reply->header);
+        self::assertArrayHasKey('battery_pct', $reply->header);
         self::assertNull($reply->header['free_cores'], 'free_cores stays null when rigmesh does not measure idle CPU cores');
         self::assertArrayHasKey('logical_cores', $reply->header);
         self::assertArrayHasKey('free_memory_mb', $reply->header);
@@ -327,6 +333,32 @@ final class MeshAppTest extends TestCase
         self::assertSame([], $reply->header['used_ports']);
         self::assertSame(['avx2', 'nvenc'], $reply->header['features']);
         self::assertContains($reply->header['provenance'], ['measured', 'simulated', 'untested']);
+
+        // Second sample after a short delay verifies live CPU utilization/free_cores invariants when measured.
+        usleep(40_000);
+        $second = $this->request($port, ['op' => 'bsm.metrics', 'token' => $token]);
+        self::assertTrue($second->header['ok'] ?? false);
+        if ($second->header['cpu_utilization_pct'] === null) {
+            self::assertNull($second->header['free_cores']);
+        } else {
+            self::assertIsNumeric($second->header['cpu_utilization_pct']);
+            self::assertGreaterThanOrEqual(0.0, (float) $second->header['cpu_utilization_pct']);
+            self::assertLessThanOrEqual(100.0, (float) $second->header['cpu_utilization_pct']);
+            if (is_int($second->header['logical_cores'] ?? null)) {
+                self::assertIsNumeric($second->header['free_cores']);
+                self::assertGreaterThanOrEqual(0.0, (float) $second->header['free_cores']);
+                self::assertLessThanOrEqual((float) $second->header['logical_cores'], (float) $second->header['free_cores']);
+            }
+        }
+        if ($second->header['thermal_celsius'] !== null) {
+            self::assertGreaterThanOrEqual(-50.0, (float) $second->header['thermal_celsius']);
+            self::assertLessThanOrEqual(200.0, (float) $second->header['thermal_celsius']);
+        }
+        if ($second->header['battery_pct'] !== null) {
+            self::assertIsInt($second->header['battery_pct']);
+            self::assertGreaterThanOrEqual(0, $second->header['battery_pct']);
+            self::assertLessThanOrEqual(100, $second->header['battery_pct']);
+        }
 
         $denied = $this->request($port, ['op' => 'bsm.metrics', 'token' => str_repeat('0', 64)]);
         self::assertSame('unauthorized', $denied->header['error'] ?? null);
@@ -391,7 +423,15 @@ final class MeshAppTest extends TestCase
         self::assertSame('box2', $remoteMetrics->header['host_id']);
         self::assertSame($idB->peerId, $remoteMetrics->header['peer_id']);
         self::assertTrue($remoteMetrics->header['online'] ?? false);
-        self::assertNull($remoteMetrics->header['free_cores']);
+        self::assertArrayHasKey('cpu_utilization_pct', $remoteMetrics->header);
+        self::assertArrayHasKey('thermal_celsius', $remoteMetrics->header);
+        self::assertArrayHasKey('battery_pct', $remoteMetrics->header);
+        if ($remoteMetrics->header['cpu_utilization_pct'] === null) {
+            self::assertNull($remoteMetrics->header['free_cores']);
+        } elseif (is_int($remoteMetrics->header['logical_cores'] ?? null)) {
+            self::assertIsNumeric($remoteMetrics->header['free_cores']);
+            self::assertLessThanOrEqual((float) $remoteMetrics->header['logical_cores'], (float) $remoteMetrics->header['free_cores']);
+        }
         self::assertSame(['sse42'], $remoteMetrics->header['features']);
         self::assertContains($remoteMetrics->header['provenance'], ['measured', 'simulated', 'untested']);
 
@@ -1052,6 +1092,285 @@ final class MeshAppTest extends TestCase
             'target' => 'main-win',
         ]), $idA->peerId);
         self::assertArrayHasKey('error', $revoked->header);
+
+        $nodeA->stop();
+        $nodeB->stop();
+    }
+
+    public function testBuildJobLifecycleWithFallbackAndJobManager(): void
+    {
+        $loop = Loop::get();
+        $stateA = $this->tempDir();
+        $stateB = $this->tempDir();
+        $pStateA = new PersistentNodeState($stateA);
+        $pStateB = new PersistentNodeState($stateB);
+        $idA = $pStateA->loadOrCreateIdentity();
+        $idB = $pStateB->loadOrCreateIdentity();
+
+        $trustA = new TrustStore();
+        $trustA->trust($idB->publicKey, 'node-b', [CapabilityScope::Observe, CapabilityScope::Control]);
+        $trustB = new TrustStore();
+        $trustB->trust($idA->publicKey, 'node-a', [CapabilityScope::Observe]);
+
+        $policy = new SharePolicy(
+            networkEnabled: true,
+            enabledScopes: [CapabilityScope::Observe, CapabilityScope::Lifecycle, CapabilityScope::Control],
+        );
+
+        // Node A has NO JobManager attached (exercises in-memory $queuedBuildJobs fallback).
+        $nodeA = new Node(new EnvDoctor([]), new HardwareRegistry([new PhpCpuBackend()]), loop: $loop, identity: $idA, trustStore: $trustA, policy: $policy);
+        // Node B has a Rigmesh JobManager attached (when available) + custom handler for failure & truncation cases.
+        $nodeB = new Node(new EnvDoctor([]), new HardwareRegistry([new PhpCpuBackend()]), loop: $loop, identity: $idB, trustStore: $trustB, policy: $policy);
+        $jobManager = null;
+        if (class_exists(\Valgorithms\Rigmesh\Jobs\JobManager::class) && method_exists($nodeB, 'configureJobManager')) {
+            $jobManager = new \Valgorithms\Rigmesh\Jobs\JobManager();
+            $nodeB->configureJobManager($jobManager);
+        }
+
+        MeshApp::register($nodeA, $pStateA, hostId: 'box1');
+        $appB = MeshApp::register(
+            $nodeB,
+            $pStateB,
+            hostId: 'box2',
+            buildDelegateHandler: static function (array $params): array {
+                if ($params['target'] === 'fail') {
+                    return [
+                        'ok' => false,
+                        'status' => 'queued',
+                        'error' => "compile error\nwith newline",
+                        'logs' => array_map(static fn (int $i): string => "line {$i}", range(1, 210)),
+                        'provenance' => 'simulated',
+                    ];
+                }
+                if ($params['target'] === 'done') {
+                    return [
+                        'ok' => true,
+                        'status' => 'completed',
+                        'logs' => ['build finished'],
+                        'provenance' => 'simulated',
+                    ];
+                }
+
+                return [
+                    'ok' => true,
+                    'status' => 'queued',
+                    'logs' => ['queued by handler'],
+                    'provenance' => 'simulated',
+                ];
+            },
+        );
+
+        $netB = $nodeB->startNetworkListener(static fn (Frame $f): Frame => new Frame(['error' => 'unsupported']), '127.0.0.1:0');
+        $pStateA->savePeerEndpoint($idB->peerId, substr($netB, 6));
+        $infoA = (new IpcService($nodeA, $stateA))->start();
+        $tokA = trim((string) file_get_contents($stateA . DIRECTORY_SEPARATOR . 'ipc-token'));
+        $portA = (int) $infoA['port'];
+
+        // 1. Fallback map lifecycle on nodeA.
+        $queued = $this->request($portA, [
+            'op' => 'bsm.build.delegate',
+            'token' => $tokA,
+            'project' => 'civ13',
+            'target' => 'nightly',
+        ]);
+        self::assertTrue($queued->header['ok'] ?? false);
+        $fallbackJobId = (string) $queued->header['job_id'];
+
+        $status = $this->request($portA, [
+            'op' => 'bsm.build.status',
+            'token' => $tokA,
+            'job_id' => $fallbackJobId,
+        ]);
+        self::assertTrue($status->header['ok'] ?? false);
+        self::assertSame($fallbackJobId, $status->header['job_id']);
+        self::assertSame('civ13', $status->header['project']);
+        self::assertSame('nightly', $status->header['target']);
+        self::assertSame('queued', $status->header['state']);
+        self::assertSame('builds', $status->header['artifacts_scope']);
+        self::assertIsInt($status->header['updated_at_unix']);
+        self::assertSame('untested', $status->header['provenance']);
+
+        $logs = $this->request($portA, [
+            'op' => 'bsm.build.logs',
+            'token' => $tokA,
+            'job_id' => $fallbackJobId,
+            'limit' => 10,
+        ]);
+        self::assertTrue($logs->header['ok'] ?? false);
+        self::assertSame('queued', $logs->header['state']);
+        self::assertCount(1, $logs->header['lines']);
+        self::assertFalse($logs->header['truncated']);
+
+        $canceled = $this->request($portA, [
+            'op' => 'bsm.build.cancel',
+            'token' => $tokA,
+            'job_id' => $fallbackJobId,
+        ]);
+        self::assertTrue($canceled->header['ok'] ?? false);
+        self::assertSame('canceled', $canceled->header['state']);
+        self::assertTrue($canceled->header['canceled']);
+
+        $canceledAgain = $this->request($portA, [
+            'op' => 'bsm.build.cancel',
+            'token' => $tokA,
+            'job_id' => $fallbackJobId,
+        ]);
+        self::assertTrue($canceledAgain->header['ok'] ?? false);
+        self::assertSame('canceled', $canceledAgain->header['state']);
+        self::assertFalse($canceledAgain->header['canceled']);
+
+        $afterCancel = $this->request($portA, [
+            'op' => 'bsm.build.status',
+            'token' => $tokA,
+            'job_id' => $fallbackJobId,
+        ]);
+        self::assertSame('canceled', $afterCancel->header['state']);
+
+        // Reject invalid job IDs, unknown job IDs, and invalid limit.
+        foreach (['../bad', '..', '.', 'bad id', str_repeat('a', 65), ''] as $badId) {
+            foreach (['bsm.build.status', 'bsm.build.logs', 'bsm.build.cancel'] as $op) {
+                $bad = $this->request($portA, ['op' => $op, 'token' => $tokA, 'job_id' => $badId]);
+                self::assertFalse($bad->header['ok'] ?? true, "expected {$op} refusal for job_id={$badId}");
+            }
+        }
+        foreach (['bsm.build.status', 'bsm.build.logs', 'bsm.build.cancel'] as $op) {
+            $missing = $this->request($portA, ['op' => $op, 'token' => $tokA, 'job_id' => 'bld-missing000']);
+            self::assertFalse($missing->header['ok'] ?? true, "expected {$op} unknown job refusal");
+        }
+        $badLimit = $this->request($portA, ['op' => 'bsm.build.logs', 'token' => $tokA, 'job_id' => $fallbackJobId, 'limit' => 'ten']);
+        self::assertFalse($badLimit->header['ok'] ?? true);
+
+        // 2. JobManager-backed remote lifecycle & R3 scope checks on nodeB.
+        $trustB->trust($idA->publicKey, 'node-a', [CapabilityScope::Observe, CapabilityScope::Control]);
+        $remoteQueued = $this->request($portA, [
+            'op' => 'bsm.build.delegate',
+            'token' => $tokA,
+            'peer' => $idB->peerId,
+            'project' => 'civ13',
+            'target' => 'release',
+        ]);
+        self::assertTrue($remoteQueued->header['ok'] ?? false);
+        $remoteJobId = (string) $remoteQueued->header['job_id'];
+        if ($jobManager !== null) {
+            self::assertNotNull($jobManager->status($remoteJobId));
+        }
+
+        $remoteFailed = $this->request($portA, [
+            'op' => 'bsm.build.delegate',
+            'token' => $tokA,
+            'peer' => $idB->peerId,
+            'project' => 'civ13',
+            'target' => 'fail',
+        ]);
+        self::assertFalse($remoteFailed->header['ok'] ?? true);
+        // TcpTransportClient rejects frames containing 'error', so invoke directly to capture the failed job_id for status/log tests.
+        $directFailed = $appB->buildDelegateNetwork(new Frame([
+            'op' => 'bsm.build.delegate',
+            'project' => 'civ13',
+            'target' => 'fail',
+        ]), $idA->peerId);
+        self::assertFalse($directFailed->header['ok'] ?? true);
+        $failedJobId = (string) $directFailed->header['job_id'];
+
+        $remoteDone = $this->request($portA, [
+            'op' => 'bsm.build.delegate',
+            'token' => $tokA,
+            'peer' => $idB->peerId,
+            'project' => 'civ13',
+            'target' => 'done',
+        ]);
+        self::assertTrue($remoteDone->header['ok'] ?? false);
+        $doneJobId = (string) $remoteDone->header['job_id'];
+
+        // Observe-only peer can query status/logs, cannot cancel.
+        $trustB->trust($idA->publicKey, 'node-a', [CapabilityScope::Observe]);
+        $failStatus = $this->request($portA, [
+            'op' => 'bsm.build.status',
+            'token' => $tokA,
+            'peer' => $idB->peerId,
+            'job_id' => $failedJobId,
+        ]);
+        self::assertTrue($failStatus->header['ok'] ?? false);
+        self::assertSame('failed', $failStatus->header['state']);
+        self::assertArrayHasKey('error_summary', $failStatus->header);
+        self::assertSame('compile error with newline', $failStatus->header['error_summary']);
+
+        $truncLogs = $this->request($portA, [
+            'op' => 'bsm.build.logs',
+            'token' => $tokA,
+            'peer' => $idB->peerId,
+            'job_id' => $failedJobId,
+            'limit' => 5,
+        ]);
+        self::assertTrue($truncLogs->header['ok'] ?? false);
+        self::assertCount(5, $truncLogs->header['lines']);
+        self::assertTrue($truncLogs->header['truncated']);
+        self::assertSame('line 210', $truncLogs->header['lines'][4]);
+
+        $cancelDenied = $this->request($portA, [
+            'op' => 'bsm.build.cancel',
+            'token' => $tokA,
+            'peer' => $idB->peerId,
+            'job_id' => $remoteJobId,
+        ]);
+        self::assertFalse($cancelDenied->header['ok'] ?? true);
+
+        // Non-build JobManager job is invisible to bsm.build.*.
+        if ($jobManager !== null) {
+            $otherJob = $jobManager->submit('other.workload', ['foo' => 'bar'], 'oth-1234');
+            foreach (['bsm.build.status', 'bsm.build.logs', 'bsm.build.cancel'] as $op) {
+                $refused = $this->request($portA, [
+                    'op' => $op,
+                    'token' => $tokA,
+                    'peer' => $idB->peerId,
+                    'job_id' => $otherJob['job_id'],
+                ]);
+                self::assertFalse($refused->header['ok'] ?? true, "non-build job must be refused on {$op}");
+            }
+        }
+
+        // Without observe scope, bsm.build.status and bsm.build.logs are refused.
+        $trustB->trust($idA->publicKey, 'node-a', [CapabilityScope::Lifecycle]);
+        self::assertFalse($this->request($portA, [
+            'op' => 'bsm.build.status',
+            'token' => $tokA,
+            'peer' => $idB->peerId,
+            'job_id' => $remoteJobId,
+        ])->header['ok'] ?? true);
+        self::assertFalse($this->request($portA, [
+            'op' => 'bsm.build.logs',
+            'token' => $tokA,
+            'peer' => $idB->peerId,
+            'job_id' => $remoteJobId,
+        ])->header['ok'] ?? true);
+
+        // With control scope, remote cancel succeeds on queued job and reports canceled=false on succeeded job.
+        $trustB->trust($idA->publicKey, 'node-a', [CapabilityScope::Observe, CapabilityScope::Control]);
+        $remoteCanceled = $this->request($portA, [
+            'op' => 'bsm.build.cancel',
+            'token' => $tokA,
+            'peer' => $idB->peerId,
+            'job_id' => $remoteJobId,
+        ]);
+        self::assertTrue($remoteCanceled->header['ok'] ?? false);
+        self::assertSame('canceled', $remoteCanceled->header['state']);
+        self::assertTrue($remoteCanceled->header['canceled']);
+
+        $cancelDone = $this->request($portA, [
+            'op' => 'bsm.build.cancel',
+            'token' => $tokA,
+            'peer' => $idB->peerId,
+            'job_id' => $doneJobId,
+        ]);
+        self::assertTrue($cancelDone->header['ok'] ?? false);
+        self::assertSame('succeeded', $cancelDone->header['state']);
+        self::assertFalse($cancelDone->header['canceled']);
+
+        // Direct revoked peer check.
+        $trustB->revoke($idA->peerId);
+        self::assertFalse($appB->buildStatusNetwork(new Frame(['op' => 'bsm.build.status', 'job_id' => $remoteJobId]), $idA->peerId)->header['ok'] ?? true);
+        self::assertFalse($appB->buildLogsNetwork(new Frame(['op' => 'bsm.build.logs', 'job_id' => $remoteJobId]), $idA->peerId)->header['ok'] ?? true);
+        self::assertFalse($appB->buildCancelNetwork(new Frame(['op' => 'bsm.build.cancel', 'job_id' => $remoteJobId]), $idA->peerId)->header['ok'] ?? true);
 
         $nodeA->stop();
         $nodeB->stop();
