@@ -5,7 +5,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AssemblyName>Civ13</AssemblyName>
-    <Version>2.38.0</Version>
+    <Version>2.39.0</Version>
     <Company>Civ13</Company>
     <Product>Civ13 Launcher</Product>
     <Description>Portable Civ13 launcher with verified client and launcher updates</Description>
@@ -18,6 +18,8 @@
     <TargetFramework>net8.0-windows</TargetFramework>
     <UseWindowsForms>true</UseWindowsForms>
     <DefineConstants>$(DefineConstants);CIV13_GUI</DefineConstants>
+    <WebView2NeverCopyLoaderDllToOutputDirectory>true</WebView2NeverCopyLoaderDllToOutputDirectory>
+    <AllowedReferenceRelatedFileExtensions>none</AllowedReferenceRelatedFileExtensions>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Program.cs" />
@@ -36,6 +38,7 @@
     <Compile Include="HostStatus.cs" />
     <Compile Include="ServerBrowser.cs" />
     <Compile Include="CommunityLinks.cs" />
+    <Compile Include="WebClient.cs" />
     <Compile Include="FooterFlow.cs" />
     <Compile Include="LocalDreamDaemon.cs" />
 
@@ -91,4 +94,18 @@
     <EmbeddedResource Include="WebPanel/www/panel.css" LogicalName="webpanel/panel.css" />
     <EmbeddedResource Include="WebPanel/www/panel.js" LogicalName="webpanel/panel.js" />
   </ItemGroup>
+  <ItemGroup Condition="'$(Civ13Gui)' == 'true'">
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4443.33" GeneratePathProperty="true" />
+  </ItemGroup>
+  <Target Name="RemoveWebView2WpfReference" BeforeTargets="ResolveAssemblyReferences" Condition="'$(Civ13Gui)' == 'true'">
+    <ItemGroup>
+      <Reference Remove="@(Reference)" Condition="'%(Filename)' == 'Microsoft.Web.WebView2.Wpf'" />
+    </ItemGroup>
+  </Target>
+  <Target Name="EmbedWebView2Loader" BeforeTargets="AssignTargetPaths" Condition="'$(Civ13Gui)' == 'true'">
+    <Error Condition="'$(PkgMicrosoft_Web_WebView2)' == '' Or !Exists('$(PkgMicrosoft_Web_WebView2)\runtimes\win-x64\native\WebView2Loader.dll')" Text="WebView2Loader.dll was not found in Microsoft.Web.WebView2 package." />
+    <ItemGroup>
+      <EmbeddedResource Include="$(PkgMicrosoft_Web_WebView2)\runtimes\win-x64\native\WebView2Loader.dll" LogicalName="webview2/WebView2Loader.dll" />
+    </ItemGroup>
+  </Target>
 </Project>
