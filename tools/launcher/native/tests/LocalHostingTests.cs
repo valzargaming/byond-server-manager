@@ -1032,6 +1032,31 @@ static class LocalHostingTests {
         Require(HostBoard.Server("civ13.dmb", "{\"state\": \"awake\", \"listening\": true, \"operation\": {\"action\": \"handover\", \"phase\": \"failed\", \"error\": \"boom\"}, \"ok\": true}", 0)
             is { Problems: [{ Fixes: [{ Action: "update" }, { Action: RegionFix.OpenLog }] }] }, "the single server's handover fix is its update");
         Require(BoardAdvice.MessageStep("Group status unavailable: did not answer within 60 s").Contains("Windows process check") && BoardAdvice.MessageStep("x").Contains("Check status"), "message steps");
+        // Context-menu Copy entries clip long labels while preserving the full text and putting the clicked item first.
+        var firstError = "World error: Handover cancelled by the host; the world resumes";
+        var secondError = "Handover failed: the standby world did not load the save in time: RECOVERY HOLD: Intended generation import failed: Stream level 1 failed helper preflight: invalid ref value at /lists/10784/1/key";
+        var clickedSecond = HostBoard.CopyEntries([firstError, secondError, firstError, "", "   "], secondError);
+        Require(clickedSecond.Count == 2
+            && clickedSecond[0].Label == "Copy: " + HostBoard.ClipMenuText(secondError)
+            && clickedSecond[0].Label.EndsWith("...", StringComparison.Ordinal)
+            && clickedSecond[0].Label.Length < secondError.Length
+            && clickedSecond[0].Text == secondError
+            && clickedSecond[1].Text == firstError, "clicked second problem copied first without truncation or duplicates");
+        var unclicked = HostBoard.CopyEntries([firstError, secondError]);
+        Require(unclicked.Select(entry => entry.Text).SequenceEqual([firstError, secondError]), "unclicked copy entries preserve visible order");
+        var bannerClick = HostBoard.CopyEntries(["", "   "], "   " + secondError);
+        Require(bannerClick.Count == 1 && bannerClick[0].Text == "   " + secondError, "banner-only copy entry kept while blank texts skipped");
+        Require(HostBoard.CopyEntries(["", "   "], "   ").Count == 0, "blank copy entries ignored");
+        var rawHandoverError = "the standby world did not load the save in time: RECOVERY HOLD: Intended generation import failed: Stream level 1 failed helper preflight: invalid ref value at /lists/10784/1/key on code/modules/persistence/loading.dm:1206 on code/modules/persistence/functions.dm:1642. No fresh round or automatic retry will run.";
+        var longHandoverCard = Problem(JsonSerializer.Serialize(new { state = "awake", operation = new { action = "handover", phase = "failed", updated = 1798275728, error = rawHandoverError } }));
+        var longHandoverProblem = longHandoverCard.Problems.Single();
+        var fullHandoverText = "Handover failed: " + rawHandoverError.TrimEnd('.');
+        Require(longHandoverProblem.Text.Length == "Handover failed: ".Length + 200
+            && longHandoverProblem.CopyText == fullHandoverText
+            && HostBoard.CopyEntries([longHandoverProblem.CopyText], longHandoverProblem.CopyText) is [var fullEntry]
+            && fullEntry.Text == fullHandoverText
+            && fullEntry.Text.Contains("code/modules/persistence/loading.dm:1206", StringComparison.Ordinal),
+            "long problem CopyText preserves untruncated text while display Text stays 200-char clipped");
         // Dismissing hides a problem in this launcher only; the same failure again, or a new one, shows again.
         var guardOne = guard.Problems[0];
         var statusOne = Row("lost").Problems[0];

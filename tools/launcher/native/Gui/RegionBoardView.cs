@@ -162,6 +162,7 @@ internal sealed class RegionBoardView : ScrollableControl {
         public Tone Tone;
         public bool Muted, OneLine;
         public string Text = "";
+        public string CopyText = "";
         public string? Next;
         public Rectangle GlyphBox, TextBox, NextLabel, NextBox;
         public int Bottom;
@@ -299,8 +300,8 @@ internal sealed class RegionBoardView : ScrollableControl {
         var y = to.Summary;
 
         // Banners: the board's own message, the travel coordinator, then each problem that three or more regions share.
-        void AddBanner(string owner, Tone tone, Glyph glyph, bool muted, bool red, string text, string? next, IReadOnlyList<Spec> specs) {
-            var block = MakeBlock(g, to, owner, -1, glyph == Glyph.None ? Px(12) : Px(30), y + Px(6), width - Px(12), tone, glyph, muted, false, text, next, specs);
+        void AddBanner(string owner, Tone tone, Glyph glyph, bool muted, bool red, string text, string? next, IReadOnlyList<Spec> specs, string? copyText = null) {
+            var block = MakeBlock(g, to, owner, -1, glyph == Glyph.None ? Px(12) : Px(30), y + Px(6), width - Px(12), tone, glyph, muted, false, text, next, specs, copyText);
             var height = Math.Max(Px(28), block.Bottom - y + Px(7));
             to.Banners.Add(new Banner { Top = y, Height = height, Problem = red, Block = block });
             y += height;
@@ -330,7 +331,7 @@ internal sealed class RegionBoardView : ScrollableControl {
                 specs.Add(new Spec("dismiss", $"Dismiss all {members.Count}", Act.Dismiss, DismissTip, Keys: group.Select(entry => entry.Problem.Key(entry.Card.Id)).ToList()));
             var needsYou = first.Severity == ProblemSeverity.NeedsYou;
             AddBanner(owner, needsYou ? Tone.Bad : Tone.Busy, needsYou ? Glyph.Alert : Glyph.Arc, false, needsYou,
-                $"{members.Count} regions: {first.Text}", first.NextStep, specs);
+                $"{members.Count} regions: {first.Text}", first.NextStep, specs, $"{members.Count} regions: {first.CopyText}");
         }
         to.HeaderTop = y;
         if (cards.Count == 0) {
@@ -399,14 +400,14 @@ internal sealed class RegionBoardView : ScrollableControl {
                 Block block;
                 if (off)
                     block = MakeBlock(g, to, owner, index, textX, top, width - Px(12), Tone.Idle, Glyph.Dash, true, false, "Dismissed: " + problem.Text, null,
-                        [new Spec("restore", "Restore", Act.Restore, "Show this problem again.", Keys: key)]);
+                        [new Spec("restore", "Restore", Act.Restore, "Show this problem again.", Keys: key)], problem.CopyText);
                 else if (grouped.Contains((card.Id, problem.Kind, problem.Text)))
                     // The banner above carries the next step and the buttons for all of them.
-                    block = MakeBlock(g, to, owner, index, textX, top, width - Px(12), tone, glyph, false, true, problem.Text, null, []);
+                    block = MakeBlock(g, to, owner, index, textX, top, width - Px(12), tone, glyph, false, true, problem.Text, null, [], problem.CopyText);
                 else {
                     var specs = problem.Fixes.Select(fix => new Spec(fix.Action, fix.Label, Act.Fix, problem.NextStep, fix, [card])).ToList();
                     if (dismissed != null) specs.Add(new Spec("dismiss", "Dismiss", Act.Dismiss, DismissTip, Keys: key));
-                    block = MakeBlock(g, to, owner, index, textX, top, width - Px(12), tone, glyph, false, false, problem.Text, problem.NextStep, specs);
+                    block = MakeBlock(g, to, owner, index, textX, top, width - Px(12), tone, glyph, false, false, problem.Text, problem.NextStep, specs, problem.CopyText);
                 }
                 if (!off && needsYou) row.Error = true;
                 row.Blocks.Add(block);
@@ -423,10 +424,10 @@ internal sealed class RegionBoardView : ScrollableControl {
     // Lays out one problem from top down: the text (wrapped, or one ellipsised line), "Next:" with the step hanging
     // beside it, then the buttons on their own line, wrapping to further lines when they do not fit.
     private Block MakeBlock(Graphics g, BoardLayout to, string owner, int row, int textX, int top, int right, Tone tone, Glyph glyph, bool muted, bool oneLine,
-            string text, string? next, IReadOnlyList<Spec> specs) {
+            string text, string? next, IReadOnlyList<Spec> specs, string? copyText = null) {
         var line = LineHeight(g, Bold);
         var span = Math.Max(Px(60), right - textX);
-        var block = new Block { Glyph = glyph, Tone = tone, Muted = muted, OneLine = oneLine, Text = text, Next = next };
+        var block = new Block { Glyph = glyph, Tone = tone, Muted = muted, OneLine = oneLine, Text = text, CopyText = string.IsNullOrWhiteSpace(copyText) ? text : copyText, Next = next };
         block.GlyphBox = new Rectangle(textX - Px(16), top + (line - Px(10)) / 2, Px(10), Px(10));
         var height = oneLine ? line : WrappedHeight(g, text, Bold, span);
         block.TextBox = new Rectangle(textX, top, span, height);
@@ -647,16 +648,37 @@ internal sealed class RegionBoardView : ScrollableControl {
     }
 
     private static string MenuText(string text) => text.Replace("&", "&&");
-    private static string Clip(string text) => text.Length > 60 ? text[..60].TrimEnd() + "..." : text;
+    private static string Clip(string text) => HostBoard.ClipMenuText(text);
 
-    // Everything the buttons do, for the keyboard: the chosen row's fixes and dismissals, then the board's own.
+    private Banner? BannerAt(Point point) {
+        if (layout is not { } at) return null;
+        var y = point.Y - AutoScrollPosition.Y;
+        return at.Banners.FirstOrDefault(banner => y >= banner.Top && y < banner.Top + banner.Height);
+    }
+
+    private Block? BlockAt(Point point, int row) {
+        if (layout is not { } at || row < 0 || row >= at.Rows.Count) return null;
+        var y = point.Y - AutoScrollPosition.Y;
+        return at.Rows[row].Blocks.FirstOrDefault(block => y >= block.TextBox.Top && y <= block.Bottom);
+    }
+
+    private static void CopyToClipboard(string text) {
+        if (string.IsNullOrEmpty(text)) return;
+        try { Clipboard.SetText(text); } catch (System.Runtime.InteropServices.ExternalException) { }
+    }
+
+    // Everything the buttons do, for the keyboard: the chosen row's fixes, copies and dismissals, then the board's own.
     // at: where the mouse asked for it, or null from the keyboard (it opens at the chosen row).
     private void OpenMenu(Point? at) {
         if (layout is not { } current) return;
         int row;
         Point where;
+        Banner? clickedBanner = null;
+        Block? clickedBlock = null;
         if (at is { } point) {
             row = RowAt(point);
+            clickedBanner = BannerAt(point);
+            clickedBlock = BlockAt(point, row);
             where = point;
         } else {
             row = Choosable ? cards.ToList().FindIndex(card => card.Id == selected) : cards.Count == 1 ? 0 : -1;
@@ -683,6 +705,20 @@ internal sealed class RegionBoardView : ScrollableControl {
             Add("Fix: " + BoardAdvice.MessageFix.Label, true, () => Run(Act.Fix, BoardAdvice.MessageFix, [], [], -1));
         if (coordinator == false && offered.Add(BoardAdvice.CoordinatorFix.Action))
             Add("Fix: " + BoardAdvice.CoordinatorFix.Label, FixEnabled(BoardAdvice.CoordinatorFix, []), () => Run(Act.Fix, BoardAdvice.CoordinatorFix, [], [], -1));
+        var visibleTexts = new List<string>();
+        if (card != null)
+            foreach (var problem in card.Problems)
+                if (!IsOff(card, problem) || showDismissed) visibleTexts.Add(problem.CopyText);
+        if (clickedBanner != null) visibleTexts.Add(clickedBanner.Block.CopyText);
+        if (card == null && clickedBanner == null && message != null && messageIsError) visibleTexts.Add(message);
+        var copies = HostBoard.CopyEntries(visibleTexts, clickedBlock?.CopyText ?? clickedBanner?.Block.CopyText);
+        if (copies.Count > 0) {
+            if (menu.Items.Count > 0) menu.Items.Add(new ToolStripSeparator());
+            foreach (var entry in copies) {
+                var text = entry.Text;
+                Add(entry.Label, true, () => CopyToClipboard(text));
+            }
+        }
         if (dismissed != null) {
             if (menu.Items.Count > 0) menu.Items.Add(new ToolStripSeparator());
             if (card != null)

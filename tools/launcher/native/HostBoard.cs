@@ -102,6 +102,8 @@ public sealed record RegionClock(string Time, string Phase, string Season, int Z
 
 public sealed record BoardCount(string Kind, int Count, string Text);
 
+public sealed record BoardCopyEntry(string Label, string Text);
+
 // NeedsYou: something the operator must do. Waiting: the host retries by itself; drawn quietly, not as an error.
 public enum ProblemSeverity { NeedsYou, Waiting }
 
@@ -119,6 +121,9 @@ public sealed record RegionFix(string Label, string Action, bool Group = false) 
 // dismissed problem that happens again shows again.
 public sealed record RegionProblem(string Kind, string Text, string NextStep, IReadOnlyList<RegionFix> Fixes,
     ProblemSeverity Severity = ProblemSeverity.NeedsYou, string Stamp = "") {
+    // Untruncated message for right-click Copy when Short() clipped Text at 200 characters.
+    public string? FullText { get; init; }
+    public string CopyText => string.IsNullOrWhiteSpace(FullText) ? Text : FullText;
     // What a dismissal remembers: the region, the problem and its occurrence.
     public string Key(string region) => region + "\n" + Kind + "\n" + Text + "\n" + Stamp;
 }
@@ -371,12 +376,12 @@ public static class HostBoard {
         if (entry.TryGetProperty("world", out var world) && world.ValueKind == JsonValueKind.Object) {
             if (world.TryGetProperty("clients", out var clients) && clients.ValueKind == JsonValueKind.Number && clients.TryGetInt32(out var count)) players = count;
             if (listening && state == "awake") revision = RunningRevision.From(world, Bool(entry, "world_cached"));
-            if (Str(world, "error") is { Length: > 0 } worldError) problems.Add(BoardAdvice.WorldError("World error: " + Short(worldError), worldError));
+            if (Str(world, "error") is { Length: > 0 } worldError) problems.Add(WithFull(BoardAdvice.WorldError("World error: " + Short(worldError), worldError), "World error: ", worldError));
             // gaia_host.py reports ready as 1/0 or true/false.
             loading = world.TryGetProperty("ready", out var ready) && (ready.ValueKind == JsonValueKind.False
                 || (ready.ValueKind == JsonValueKind.Number && ready.TryGetInt32(out var flag) && flag == 0));
         }
-        if (Str(entry, "error") is { Length: > 0 } statusError) problems.Add(BoardAdvice.StatusUnavailable("Status unavailable: " + Short(statusError)));
+        if (Str(entry, "error") is { Length: > 0 } statusError) problems.Add(WithFull(BoardAdvice.StatusUnavailable("Status unavailable: " + Short(statusError)), "Status unavailable: ", statusError));
 
         string? working = null;
         if (entry.TryGetProperty("operation", out var operation) && operation.ValueKind == JsonValueKind.Object
@@ -384,8 +389,8 @@ public static class HostBoard {
             var act = Words(action);
             if (Str(operation, "error") is { Length: > 0 } failed)
                 problems.Add(action == "update" && phase == "failed" && Bool(operation, "retryable")
-                    ? BoardAdvice.UpdateWaiting("Update waiting: " + Short(failed), Stamp(operation))
-                    : BoardAdvice.ActionFailed(Capital(act) + " failed: " + Short(failed), action, failed, Stamp(operation)));
+                    ? WithFull(BoardAdvice.UpdateWaiting("Update waiting: " + Short(failed), Stamp(operation)), "Update waiting: ", failed)
+                    : WithFull(BoardAdvice.ActionFailed(Capital(act) + " failed: " + Short(failed), action, failed, Stamp(operation)), Capital(act) + " failed: ", failed));
             else if (Bool(entry, "busy")) working = act + ": " + Words(phase);
             else notes.Add("last " + act + " " + Words(phase));
         } else if (Bool(entry, "busy")) working = "an action is running";
@@ -402,7 +407,7 @@ public static class HostBoard {
             var restarts = watchdog.TryGetProperty("restarts", out var list) && list.ValueKind == JsonValueKind.Array ? list.GetArrayLength() : 0;
             var last = Str(watchdog, "last_event") is { } kind ? Words(kind) : "a crash";
             if (watchdog.TryGetProperty("gave_up", out _)) problems.Add(BoardAdvice.WatchdogGaveUp($"Watchdog gave up after repeated restarts ({last}); start it by hand"));
-            else if (!listening && Str(watchdog, "last_refusal") is { Length: > 0 } refusal) problems.Add(BoardAdvice.WatchdogRefused("Watchdog could not restart it: " + Short(refusal)));
+            else if (!listening && Str(watchdog, "last_refusal") is { Length: > 0 } refusal) problems.Add(WithFull(BoardAdvice.WatchdogRefused("Watchdog could not restart it: " + Short(refusal)), "Watchdog could not restart it: ", refusal));
             else if (Bool(watchdog, "cold")) notes.Add("watchdog left it asleep (low memory)");
             else if (restarts > 0) notes.Add($"watchdog restarted it {restarts} time{(restarts == 1 ? "" : "s")} recently (last: {last})");
         }
@@ -462,10 +467,12 @@ public static class HostBoard {
                 var error = Str(stage, "error") is { Length: > 0 } failed ? failed : null;
                 // A running region's build waits for the mainland's live answer; nothing failed.
                 if (Bool(stage, "retryable")) {
-                    problems.Add(BoardAdvice.BuildWaiting("Update waiting" + (error != null ? ": " + Short(error) : ""), error));
+                    var waitProblem = BoardAdvice.BuildWaiting("Update waiting" + (error != null ? ": " + Short(error) : ""), error);
+                    problems.Add(error != null ? WithFull(waitProblem, "Update waiting: ", error) : waitProblem);
                     return (RegionBuild.Behind, "Update waiting");
                 }
-                problems.Add(BoardAdvice.BuildFailed("Update build failed" + (error != null ? ": " + Short(error) : ""), error));
+                var buildProblem = BoardAdvice.BuildFailed("Update build failed" + (error != null ? ": " + Short(error) : ""), error);
+                problems.Add(error != null ? WithFull(buildProblem, "Update build failed: ", error) : buildProblem);
                 return (RegionBuild.Failed, "Build failed");
             }
             if (phase == "ready") {
@@ -512,6 +519,22 @@ public static class HostBoard {
         return counts;
     }
 
+    public static string ClipMenuText(string text) => text.Length > 60 ? text[..60].TrimEnd() + "..." : text;
+
+    // Context-menu Copy entries for board problems/banners: puts the clicked entry first, then the rest
+    // of the visible texts in order, deduplicated while keeping the full unclipped text for the clipboard.
+    public static IReadOnlyList<BoardCopyEntry> CopyEntries(IReadOnlyList<string> visibleTexts, string? clickedText = null) {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var entries = new List<BoardCopyEntry>();
+        void Add(string? text) {
+            if (string.IsNullOrWhiteSpace(text) || !seen.Add(text)) return;
+            entries.Add(new BoardCopyEntry("Copy: " + ClipMenuText(text), text));
+        }
+        Add(clickedText);
+        foreach (var text in visibleTexts) Add(text);
+        return entries;
+    }
+
     private static JsonDocument? LastObject(string output) {
         foreach (var candidate in output.Split('\n').Reverse()) {
             var line = candidate.Trim();
@@ -529,9 +552,15 @@ public static class HostBoard {
         json.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
     private static bool Bool(JsonElement json, string name) =>
         json.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.True;
+    private static string Normalize(string text) =>
+        string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)).TrimEnd('.');
     private static string Short(string text) {
-        text = string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)).TrimEnd('.');
+        text = Normalize(text);
         return text.Length > 200 ? text[..200] : text;
+    }
+    private static RegionProblem WithFull(RegionProblem problem, string prefix, string raw) {
+        var full = prefix + Normalize(raw);
+        return full.Length > problem.Text.Length ? problem with { FullText = full } : problem;
     }
     // When the failed operation was last written (gaia_host.py record's "updated"), so the same failure again is new.
     private static string Stamp(JsonElement operation) =>
