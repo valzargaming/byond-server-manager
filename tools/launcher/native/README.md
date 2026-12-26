@@ -946,3 +946,32 @@ The [phone panel](WebPanel/README.md) serves the Host tab's board and everyday
 actions to paired phones on the home network. It is off until `web-panel.json`
 exists; the launcher window then runs it and the Host tab's **Phone panel**
 button pairs and removes phones.
+
+## Built-in web client
+
+The **Web client** tab in the Player section embeds the web interface from
+`https://discord-app.valzargaming.com/` directly inside the launcher window
+using Microsoft Edge WebView2 (`WebClient.cs`, `Gui/WebClientPage.cs`). Run
+`Civ13.exe --web-client` to open straight to this tab.
+
+- **Lazy startup**: WebView2 initializes only when you open the **Web client**
+  tab, so hosts using only server-management tabs pay zero browser overhead and
+  offline `--render-tabs` draws never touch the network.
+- **Persistent session**: WebView2 stores its profile, Discord session cookies,
+  and planner/view preferences under `<launcher root>\webview2`.
+- **Single-file packaging**: the `win-x64` `WebView2Loader.dll` is embedded
+  inside `Civ13.exe` (verified by `--self-check`) and extracted by SHA-256 into
+  `<launcher root>\webview2\loader\` on first use, while non-GUI `net8.0` test
+  restores stay offline with zero package dependencies.
+- **Navigation and BYOND links**: same-origin pages and Discord OAuth2 sign-in
+  stay in-app; `byond://` links on the All modes hub validate against approved
+  hosts (`civ13.com`, `play.valzargaming.com`, or loopback when pointing at a
+  local `discord_activity` server) and launch the verified Dream Seeker client
+  with a freshly resolved IPv4 address; external `https://` links (such as
+  `byond.com`) open in your default browser; unsupported schemes are blocked.
+- **Custom or local address**: **Address...** switches between the default
+  `https://discord-app.valzargaming.com/`, a discovered local host
+  `discord_activity` port (if configured in the host group), or another
+  `https://` / loopback URL stored in `web-client.json` (schema 1).
+- **Runtime fallback**: if the Microsoft Edge WebView2 Runtime is not installed,
+  the tab offers a direct download link and an **Open in browser** button.

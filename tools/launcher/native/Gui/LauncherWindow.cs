@@ -168,7 +168,7 @@ internal sealed partial class LauncherWindow : Form {
     private long? inFlightMaintenanceFinished;
     private Func<string>? chosenRegion;
 
-    public static int Run(string root, Version version, bool fromDiscord = false) {
+    public static int Run(string root, Version version, bool fromDiscord = false, bool openWebClient = false) {
         var thread = new Thread(() => {
             ConsoleWindow.ReleaseIfOwned();
             Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
@@ -177,7 +177,7 @@ internal sealed partial class LauncherWindow : Form {
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
             // Start-menu entry so Windows search (and computer use) can open the portable launcher.
             if (StartMenuShortcut.Ensure() is { } shortcutProblem) Console.WriteLine(shortcutProblem);
-            using var window = new LauncherWindow(root, version) { startedByDiscord = fromDiscord };
+            using var window = new LauncherWindow(root, version) { startedByDiscord = fromDiscord, startOnWebClient = openWebClient };
             Application.ThreadException += (_, e) => window.ReportError("Unexpected error", e.Exception);
             Application.Run(window);
         });
@@ -214,10 +214,14 @@ internal sealed partial class LauncherWindow : Form {
         workspace.Controls.Add(navRail, 0, 0);
         workspace.Controls.Add(tabs, 1, 0);
         navRail.SelectedChanged += page => { if (tabs.TabPages.Contains(page)) tabs.SelectedTab = page; };
-        tabs.SelectedIndexChanged += (_, _) => navRail.SyncSelection(tabs.SelectedTab);
+        tabs.SelectedIndexChanged += (_, _) => {
+            navRail.SyncSelection(tabs.SelectedTab);
+            OnWebClientTabChanged();
+        };
 
         var drawer = BuildLogDrawer();
         tabs.TabPages.Add(BuildPlayPage());
+        tabs.TabPages.Add(BuildWebClientPage());
         RebuildNavRail();
 
         Controls.Add(workspace);
@@ -232,6 +236,7 @@ internal sealed partial class LauncherWindow : Form {
             effectiveDark = LauncherSkin.Dark;
             foreach (var form in Application.OpenForms.Cast<Form>().ToArray()) LauncherSkin.Apply(form);
             RefreshPlayStatusColors();
+            SyncWebClientTheme();
             navRail.Invalidate();
         }
         // High Contrast changes the system colors at runtime. Reapply all open launcher
@@ -250,7 +255,7 @@ internal sealed partial class LauncherWindow : Form {
         if (renderTo == null) Shown += async (_, _) => await Startup();
         else Shown += async (_, _) => await RenderTabsTo(renderTo);
         FormClosing += async (_, e) => await StopBotBeforeClosing(e);
-        FormClosed += (_, _) => { phonePanel?.Dispose(); viewPictures?.Dispose(); foreach (var (_, manager) in managers.Values) manager?.Dispose(); waitTimer.Dispose(); hostPoll?.Dispose(); hostIdlePoll?.Dispose(); transport.Dispose(); signInHttp?.Dispose(); teamChat?.Dispose(); voiceSession?.Dispose(); presencePump.Dispose(); presence?.Clear(); presence?.Dispose(); ownedBot.Dispose(); StopMeshOnClose(); };
+        FormClosed += (_, _) => { DisposeWebClient(); phonePanel?.Dispose(); viewPictures?.Dispose(); foreach (var (_, manager) in managers.Values) manager?.Dispose(); waitTimer.Dispose(); hostPoll?.Dispose(); hostIdlePoll?.Dispose(); transport.Dispose(); signInHttp?.Dispose(); teamChat?.Dispose(); voiceSession?.Dispose(); presencePump.Dispose(); presence?.Clear(); presence?.Dispose(); ownedBot.Dispose(); StopMeshOnClose(); };
         waitTimer.Tick += (_, _) => UpdatePendingWait();
     }
 
@@ -831,6 +836,7 @@ internal sealed partial class LauncherWindow : Form {
         if (hostPage != null) manageLink.Text = "Server management";
         manageLink.Enabled = true;
         UpdateReadiness();
+        if (startOnWebClient && webClientPage != null && !renderMode) tabs.SelectedTab = webClientPage;
     }
 
     private void RebuildNavRail() {
@@ -863,7 +869,7 @@ internal sealed partial class LauncherWindow : Form {
         if (profile.Mesh != null || profile.MeshProblem != null) tabs.TabPages.Add(BuildMeshPage(profile));
         if (profile.Control != null || profile.Bot != null) tabs.TabPages.Add(BuildUpdatesPage(profile));
         RebuildNavRail();
-        if (!renderMode && hostPage != null) tabs.SelectedTab = hostPage;
+        if (!renderMode && hostPage != null && !startOnWebClient) tabs.SelectedTab = hostPage;
     }
 
     private async Task EnsureByond() {

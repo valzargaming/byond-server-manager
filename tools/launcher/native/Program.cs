@@ -23,6 +23,7 @@ public static class Program {
         output.WriteLine("  --local-dreamdaemon <absolute host receipt>");
         output.WriteLine("      Join the verified local host; requires --root.");
         output.WriteLine("  --console                      Use the text menu instead of the launcher window.");
+        output.WriteLine("  --web-client                   Open the launcher directly to the built-in web client.");
         output.WriteLine("  --from-discord                 Started by Discord for a Join (the Social SDK companion registers this).");
         output.WriteLine("  --bot status|check-update|start|stop|restart|update|repair [--root <absolute folder>]");
         output.WriteLine("  --wmi check  (experimental: is Windows' WMI service answering? read-only, lists the repair steps)");
@@ -88,6 +89,11 @@ public static class Program {
             if (args.SequenceEqual(["--self-check"])) {
                 RequiredByond().Validate();
                 RequiredMeshPhp().Validate();
+#if CIV13_GUI
+                using var loader = Assembly.GetExecutingAssembly().GetManifestResourceStream("webview2/WebView2Loader.dll")
+                    ?? throw new InvalidOperationException("Bundled WebView2Loader.dll missing.");
+                if (loader.Length < 1024) throw new InvalidOperationException("Bundled WebView2Loader.dll is truncated.");
+#endif
                 Console.WriteLine("PASS: embedded BYOND manifest and native launcher entrypoint.");
                 return 0;
             }
@@ -160,9 +166,11 @@ public static class Program {
             string? localReceipt = null;
             var textMenu = false;
             var fromDiscord = false;
+            var openWebClient = false;
             for (var index = 0; index < args.Length; index++) {
                 if (args[index] == "--console" && !textMenu) textMenu = true;
                 else if (args[index] == "--from-discord" && !fromDiscord) fromDiscord = true;
+                else if (args[index] == "--web-client" && !openWebClient) openWebClient = true;
                 else if (args[index] == "--root" && explicitRoot == null && index + 1 < args.Length)
                     explicitRoot = LocalDreamDaemon.RequirePath(args[++index]);
                 else if (args[index] == "--local-dreamdaemon" && localReceipt == null && index + 1 < args.Length)
@@ -194,7 +202,7 @@ public static class Program {
             }
 #if CIV13_GUI
             // The window is the normal entrypoint; --console or redirected input keeps the text menu.
-            if (!textMenu && !Console.IsInputRedirected) return Gui.LauncherWindow.Run(root, version, fromDiscord);
+            if (!textMenu && !Console.IsInputRedirected) return Gui.LauncherWindow.Run(root, version, fromDiscord, openWebClient);
 #endif
             using var owner = Updater.Lock(root);
             using var transport = new ReleaseTransport(new HttpClientHandler { AllowAutoRedirect = false }, Console.WriteLine);

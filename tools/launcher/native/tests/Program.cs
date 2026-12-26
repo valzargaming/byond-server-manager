@@ -72,7 +72,7 @@ try {
         Require(help.Contains("process state, ownership and readiness remain unknown") &&
             help.Contains("inspect the displayed status for freshness"), "help implied parsed registrations prove readiness");
         Require(help.Contains("launcher is optional for BYOND gameplay"), "help omitted the ordinary BYOND path");
-        Require(help.Contains("--root") && help.Contains("--local-dreamdaemon") && help.Contains("--console") && help.Contains("--mesh-serve") && help.Contains("--mesh "), "help omitted existing options");
+        Require(help.Contains("--root") && help.Contains("--local-dreamdaemon") && help.Contains("--console") && help.Contains("--web-client") && help.Contains("--mesh-serve") && help.Contains("--mesh "), "help omitted existing options");
         Require(!help.Contains("--server-port"), "help offers the removed port override");
     }
     if (args.Length is 1 or 2 && args[0] == "--byond-only") {
@@ -155,6 +155,7 @@ try {
     assertions += await ManagerWiringTests.Run(root);
     assertions += DiscordPresenceTests.Run(root);
     assertions += await DiscordSignInTests.Run(root);
+    assertions += WebClientTests.Run(root);
     const string privateFailure = "PRIVATE https://name:password@example.test/private?token=secret\r\nINJECTED";
     var reset = new System.Net.Sockets.SocketException(10054);
     var tls = new System.Security.Authentication.AuthenticationException(privateFailure, reset);
