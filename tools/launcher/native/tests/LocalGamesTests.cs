@@ -51,12 +51,14 @@ static class LocalGamesTests {
             {"id":"outbreak","name":"Outbreak","about":"The dead.","kind":"server","enabled":false,"set_up":true,"state":"running","port":1921,"players":0,"problem":"It is switched off, but Outbreak still runs.","worlds":[],"config":"C:/o.json"},
             {"id":"station","name":"Station","about":"Space.","kind":"server","enabled":false,"set_up":true,"state":"off","port":1901,"players":null,"problem":null,"worlds":[]},
             {"id":"fortress","name":"Fortress","about":"Dwarves.","kind":"server","enabled":true,"set_up":true,"state":"stopped","port":2001,"players":null,"problem":null,"worlds":[]},
+            {"id":"hotel","name":"Hotel Delphine","about":"A hotel.","kind":"server","enabled":true,"set_up":true,"state":"running","port":2021,"players":2,"problem":null,"worlds":[
+              {"id":"hotel","name":"Hotel Delphine","port":2021,"front":true,"state":"awake","busy":false,"action":"start","phase":"done","players":2,"answers":true,"error":null}],"config":"C:/hotel.json"},
             {"id":"deep-crew","name":"Deep Crew","about":"The sea.","kind":"server","enabled":false,"set_up":false,"state":"not_set_up","port":null,"players":null,"problem":null,"worlds":[]},
             {"id":"--apply","name":"Bad"}, 7]}
             """;
         // The script answers on one line.
         var games = LocalGames.ParseGames(0, answer.Split('\n')[0] + "\n" + string.Concat(answer.Split('\n').Skip(1).Select(line => line.Trim())));
-        Require(games is { Ok: true, Games.Count: 6 }, "games parsed, bad ids left out: " + games.Error);
+        Require(games is { Ok: true, Games.Count: 7 }, "games parsed, bad ids left out: " + games.Error);
         HostedGame Game(string id) => games.Games.Single(game => game.Id == id);
         Require(Game("main-world") is { IsMain: true, CanSwitchOn: false, CanSwitchOff: false, SwitchText: "Main world" }, "the main world is never switched");
         Require(Game("tdm") is { Name: "Barracks and Battle", CanSwitchOn: false, CanSwitchOff: true, SwitchText: "On", StateText: "Running", PortText: "1961", PlayersText: "14" }, "a running game");
@@ -64,9 +66,10 @@ static class LocalGamesTests {
         Require(Game("outbreak") is { CanSwitchOn: true, CanSwitchOff: true, SwitchText: "Off" }, "one that is off but still runs can be stopped again");
         Require(Game("station") is { CanSwitchOn: true, CanSwitchOff: false, StateText: "Stopped" }, "one that is off");
         Require(Game("fortress") is { CanSwitchOn: true, CanSwitchOff: true, StateText: "Not running" }, "one that is on but down");
+        Require(Game("hotel") is { Kind: "server", CanSwitchOn: false, CanSwitchOff: true, SwitchText: "On", StateText: "Running", PortText: "2021", PlayersText: "2", Config: "C:/hotel.json" }, "standalone hotel");
         Require(Game("deep-crew") is { CanSwitchOn: true, CanSwitchOff: false, SwitchText: "Not set up", PortText: "" }, "one that is not set up");
         Require(!(Game("tdm") with { State = "stopping" }).CanSwitchOff && (Game("tdm") with { State = "starting" }) is { CanSwitchOn: false, CanSwitchOff: true }, "one on its way");
-        Require(games.Describe() == "2 of 5 games switched on: Barracks and Battle, Fortress. Look at Outbreak.", "summary: " + games.Describe());
+        Require(games.Describe() == "3 of 6 games switched on: Barracks and Battle, Fortress, Hotel Delphine. Look at Outbreak.", "summary: " + games.Describe());
 
         foreach (var old in new[] { "games", "game-on", "game-off" }) {
             var output = $"usage: shard_group.py\nshard_group.py: error: argument action: invalid choice: '{old}' (choose from 'status')";

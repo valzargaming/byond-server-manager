@@ -16,8 +16,8 @@ public sealed record GameWorld(string Id, string Name, int Port, bool Front, str
         : State switch { "awake" => "running", "asleep" => "asleep", "unknown" => "not known", _ => "stopped" };
 }
 
-// Kind: "main" (the world the Host server tab runs, never switched here), "server" (a group of its own) or "page" (inside
-// the Discord page, no port). State: host_games.py's word for what it is doing.
+// Kind: "main" (the world the Host server tab runs, never switched here), "server" (a group of its own), or legacy "page"
+// (older Civ13 checkouts where Hotel Delphine opened inside a region). State: host_games.py's word for what it is doing.
 public sealed record HostedGame(string Id, string Name, string About, string Kind, bool Enabled, bool SetUp, string State, int? Port,
     int? Players, string? Problem, IReadOnlyList<GameWorld> Worlds, string? Config) {
     public bool IsMain => Kind == "main";
@@ -130,7 +130,7 @@ public static class LocalGames {
         if (!plan.Ok || Last(output) is not { } line) return new GameSwitch(plan, false, []);
         using var document = JsonDocument.Parse(line);
         var refused = Refusals(document.RootElement);
-        // The hotel's way in is a setting of its region, applied in the same step.
+        // Legacy Civ13 checkouts applied the hotel's region setting in the same step.
         if (document.RootElement.TryGetProperty("config_apply", out var applied)) refused.AddRange(Refusals(applied));
         return new GameSwitch(plan, LocalBot.Bool(document.RootElement, "restart_host"), refused);
     }
