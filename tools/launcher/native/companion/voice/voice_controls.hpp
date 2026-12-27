@@ -25,6 +25,7 @@
 // team radio while the game lets the player hear it.
 #include "team_chat.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -127,46 +128,101 @@ inline std::string error_event(std::string_view code, std::string_view text) {
   return prefix() + "error " + std::string(code) + " " + chat::base64_encode(chat::fit(text, 200).text);
 }
 
-// What the player asked for. Applied to the SDK client with the client-wide
-// calls (Client::SetSelfMuteAll, SetSelfDeafAll, SetOutputVolume), which
-// cover every call. Client is any type with those three members.
+// What the player asked for (launcher controls merged with in-game Voice Panel
+// overrides). Applied to the SDK client with the client-wide calls
+// (Client::SetSelfMuteAll, SetSelfDeafAll, SetOutputVolume), which cover every
+// call. Client is any type with those three members.
 struct Settings {
   bool muted = false;
   bool deafened = false;
   int volume = default_volume;
 
-  // Applies one command; returns whether anything changed. Leave and retry
-  // are the caller's.
+  bool game_muted = false;
+  bool game_deafened = false;
+  std::optional<int> game_volume;
+
+  bool applied_muted = false;
+  bool applied_deafened = false;
+  int applied_volume = default_volume;
+
+  bool effective_muted() const { return muted || game_muted; }
+  bool effective_deafened() const { return deafened || game_deafened; }
+  int effective_volume() const { return game_volume.has_value() ? *game_volume : volume; }
+
+  template <class Client>
+  bool sync(Client &client) {
+    bool changed = false;
+    const bool em = effective_muted();
+    if (em != applied_muted) {
+      applied_muted = em;
+      client.SetSelfMuteAll(em);
+      changed = true;
+    }
+    const bool ed = effective_deafened();
+    if (ed != applied_deafened) {
+      applied_deafened = ed;
+      client.SetSelfDeafAll(ed);
+      changed = true;
+    }
+    const int ev = effective_volume();
+    if (ev != applied_volume) {
+      applied_volume = ev;
+      client.SetOutputVolume(ev);
+      changed = true;
+    }
+    return changed;
+  }
+
+  // Applies one launcher command; returns whether the launcher setting changed.
+  // Leave and retry are the caller's.
   template <class Client>
   bool apply(const Command &c, Client &client) {
     switch (c.kind) {
     case Kind::mute:
       if (muted == (c.value != 0)) return false;
       muted = c.value != 0;
-      client.SetSelfMuteAll(muted);
+      sync(client);
       return true;
     case Kind::deafen:
       if (deafened == (c.value != 0)) return false;
       deafened = c.value != 0;
-      client.SetSelfDeafAll(deafened);
+      sync(client);
       return true;
     case Kind::volume:
       if (volume == c.value) return false;
       volume = c.value;
-      client.SetOutputVolume(volume);
+      sync(client);
       return true;
     default:
       return false;
     }
   }
 
-  // After a new call starts or Discord reconnects: the same settings again,
+  void set_game_only(bool g_muted, bool g_deafened, std::optional<int> g_volume) {
+    game_muted = g_muted;
+    game_deafened = g_deafened;
+    if (g_volume) game_volume = std::clamp(*g_volume, 0, max_volume);
+    else game_volume.reset();
+  }
+
+  // Applies in-game Voice Panel overrides; returns whether any effective SDK
+  // setting changed.
+  template <class Client>
+  bool apply_game(bool g_muted, bool g_deafened, std::optional<int> g_volume, Client &client) {
+    set_game_only(g_muted, g_deafened, g_volume);
+    return sync(client);
+  }
+
+  // After a new call starts or Discord reconnects: the effective settings again,
   // only where they differ from Discord's defaults.
   template <class Client>
-  void reapply(Client &client) const {
-    if (muted) client.SetSelfMuteAll(true);
-    if (deafened) client.SetSelfDeafAll(true);
-    if (volume != default_volume) client.SetOutputVolume(volume);
+  void reapply(Client &client) {
+    applied_muted = effective_muted();
+    applied_deafened = effective_deafened();
+    applied_volume = effective_volume();
+    if (applied_muted) client.SetSelfMuteAll(true);
+    if (applied_deafened) client.SetSelfDeafAll(true);
+    if (applied_volume != default_volume) client.SetOutputVolume(applied_volume);
   }
 
   std::string event() const { return settings_event(muted, deafened, volume); }

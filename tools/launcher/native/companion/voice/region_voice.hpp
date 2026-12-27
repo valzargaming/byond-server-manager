@@ -10,6 +10,7 @@
 //   Everyone else in the region call is muted locally.
 // - An answer older than stale_ms closes both microphones and mutes the
 //   region call, so a stalled game connection never leaves anyone open.
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -219,6 +220,10 @@ inline bool valid_voice_key(std::string_view key) {
 
 // ---------------------------------------------------------------- game state
 struct GameState {
+  struct Redirect {
+    std::string host;
+    uint16_t port = 0;
+  };
   int64_t gen = 0;
   int ready = 0;         // 1 once the game knows this player's Discord ID
   uint64_t me = 0;
@@ -236,7 +241,46 @@ struct GameState {
   std::optional<bool> self_mute;
   std::optional<bool> self_deaf;
   std::optional<int> in_game_volume;
+  std::optional<Redirect> redirect;
 };
+
+inline bool is_loopback_host(std::string_view host) {
+  if (host == "127.0.0.1" || host == "::1") return true;
+  if (host.size() == 9) {
+    static constexpr char kLocal[] = "localhost";
+    for (std::size_t i = 0; i < 9; ++i) {
+      char c = host[i];
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+      if (c != kLocal[i]) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+inline bool same_host_icase(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    char ca = a[i], cb = b[i];
+    if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+    if (ca != cb) return false;
+  }
+  return true;
+}
+
+// Only allow port redirects on the same verified host (or loopback-to-loopback)
+// so a server answer can never steer civ13-voice.exe to a third-party host.
+inline std::optional<uint16_t> redirect_target_port(
+    std::string_view orig_host, uint16_t current_port,
+    const std::optional<GameState::Redirect> &redirect) {
+  if (!redirect || redirect->port == 0 || redirect->port == current_port) return std::nullopt;
+  if (same_host_icase(orig_host, redirect->host) ||
+      (is_loopback_host(orig_host) && is_loopback_host(redirect->host))) {
+    return redirect->port;
+  }
+  return std::nullopt;
+}
 
 // The game's civ13_voice_state answer. Null for anything malformed or for a
 // version this app does not know.
@@ -248,6 +292,19 @@ inline std::optional<GameState> parse_state(std::string_view text) {
   s.gen = json->int_at("gen").value_or(0);
   if (auto token_url = json->string_at("token_url")) {
     if (token_url->size() <= 512) s.token_url = *token_url;
+  }
+  if (const Json *redir = json->get("redirect"); redir && redir->kind == Json::Kind::object) {
+    auto rport = redir->int_at("port");
+    auto rhost = redir->string_at("host");
+    if (rport && *rport > 0 && *rport <= 65535 && rhost && !rhost->empty() && rhost->size() <= 253) {
+      bool host_ok = true;
+      for (char c : *rhost) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '-' || c == '.' || c == ':';
+        if (!ok) { host_ok = false; break; }
+      }
+      if (host_ok) s.redirect = GameState::Redirect{*rhost, static_cast<uint16_t>(*rport)};
+    }
   }
   if (auto ready = json->int_at("ready")) {
     s.ready = static_cast<int>(*ready);
@@ -566,11 +623,16 @@ inline Mix mix(const std::optional<GameState> &state, int64_t last_ok_ms,
       auto heard = state->hear.find(who);
       if (heard != state->hear.end() && heard->second > 0)
         volume = static_cast<float>(heard->second);
+      auto radio = state->radio_hear.find(who);
+      if (radio != state->radio_hear.end() && radio->second > 0) {
+        const float rv = static_cast<float>(radio->second);
+        volume = volume ? (std::max)(*volume, rv) : rv;
+      }
     }
     out.region[who] = volume;
   }
   if (fresh) {
-    out.region_ptt = state->talk;
+    out.region_ptt = state->talk || state->radio_talk;
     out.team_ptt = state->team_talk;
     out.team_audible = !state->team.empty();
   }

@@ -6,6 +6,8 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -211,6 +213,66 @@ inline void scale_pcm_s16le(std::vector<int16_t> &samples, int volume_percent) {
     s = static_cast<int16_t>(std::clamp(scaled, -32768, 32767));
   }
 }
+
+constexpr std::size_t kMaxQueuedSamplesPerSpeaker = kDefaultSampleRate / 10; // 100ms cap
+constexpr std::size_t kMaxTrackedStreams = 64;
+
+// Per-speaker additive S16LE mixer so simultaneous Rigmesh speakers are summed
+// sample-for-sample instead of concatenated end-to-end into the render buffer.
+class SpeakerMixer {
+public:
+  void push(uint32_t stream_id, const int16_t *samples, std::size_t count) {
+    if (!samples || count == 0) return;
+    auto it = streams_.find(stream_id);
+    if (it == streams_.end()) {
+      if (streams_.size() >= kMaxTrackedStreams) return;
+      it = streams_.emplace(stream_id, std::deque<int16_t>{}).first;
+    }
+    auto &q = it->second;
+    q.insert(q.end(), samples, samples + count);
+    if (q.size() > kMaxQueuedSamplesPerSpeaker) {
+      const std::size_t drop = q.size() - kMaxQueuedSamplesPerSpeaker;
+      q.erase(q.begin(), q.begin() + static_cast<std::ptrdiff_t>(drop));
+    }
+  }
+
+  std::vector<int16_t> mix_available(int volume_percent,
+                                     std::size_t max_samples = kMaxQueuedSamplesPerSpeaker) {
+    std::size_t out_len = 0;
+    for (const auto &[id, q] : streams_) out_len = (std::max)(out_len, q.size());
+    out_len = (std::min)(out_len, max_samples);
+    if (out_len == 0) return {};
+
+    const int clamped_vol = std::clamp(volume_percent, 0, 200);
+    std::vector<int16_t> out(out_len, 0);
+    for (std::size_t i = 0; i < out_len; ++i) {
+      int32_t sum = 0;
+      for (auto &[id, q] : streams_) {
+        if (!q.empty()) {
+          sum += static_cast<int32_t>(q.front());
+          q.pop_front();
+        }
+      }
+      if (clamped_vol == 0) {
+        out[i] = 0;
+      } else {
+        const int64_t scaled = (static_cast<int64_t>(sum) * clamped_vol) / 100;
+        out[i] = static_cast<int16_t>(std::clamp<int64_t>(scaled, -32768, 32767));
+      }
+    }
+    for (auto it = streams_.begin(); it != streams_.end();) {
+      if (it->second.empty()) it = streams_.erase(it);
+      else ++it;
+    }
+    return out;
+  }
+
+  void clear() { streams_.clear(); }
+  std::size_t active_streams() const { return streams_.size(); }
+
+private:
+  std::map<uint32_t, std::deque<int16_t>> streams_;
+};
 
 // Active outbound channel byte chosen from fresh game PTT flags, or 0 when silent.
 inline char active_channel(bool fresh, bool muted, bool deafened, bool speak,

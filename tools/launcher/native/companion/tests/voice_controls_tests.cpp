@@ -111,6 +111,25 @@ static void settings() {
   team.deaf = true;
   mix.restore(team);
   check(!team.deaf && mix.hears(42), "an open radio is heard again after undeafen");
+
+  // In-game Voice Panel overrides merge cleanly with launcher controls on Discord SDK.
+  FakeClient panel_client;
+  Settings panel;
+  check(panel.apply_game(true, false, 150, panel_client), "in-game mute and volume reach SDK client");
+  check(panel.effective_muted() && !panel.effective_deafened() && panel.effective_volume() == 150,
+        "effective settings reflect game panel");
+  check(panel_client.calls == std::vector<std::string>{"mute 1", "volume 150"},
+        "only changed effective settings are sent");
+  panel_client.calls.clear();
+  check(!panel.apply_game(true, false, 150, panel_client) && panel_client.calls.empty(),
+        "unchanged in-game settings do not repeat SDK calls");
+  // Launcher mute while game mute is already active: launcher flag flips, no duplicate SDK mute.
+  check(panel.apply(Command{Kind::mute, 1}, panel_client) && panel_client.calls.empty(),
+        "launcher mute does not duplicate already-muted SDK state");
+  // Clearing game mute keeps SDK muted while launcher mute is still on; clearing volume restores launcher 100%.
+  check(panel.apply_game(false, false, std::nullopt, panel_client), "clearing in-game volume restores launcher volume");
+  check(panel.effective_muted() && panel.effective_volume() == 100, "launcher mute holds after game mute clears");
+  check(panel_client.calls == std::vector<std::string>{"volume 100"}, "only volume changed on SDK");
 }
 
 static void speakers() {
