@@ -84,6 +84,7 @@ struct Arguments {
   uint16_t port = 0;
   DWORD watch_pid = 0;
   int chat = 0; // 0 none, 1 team chat, 2 team chat and voice controls
+  bool use_adpcm = false; // opt-in IMA-ADPCM codec for Rigmesh transport (default S16LE)
 };
 
 std::optional<Arguments> parse_arguments(int argc, char **argv) {
@@ -99,6 +100,8 @@ std::optional<Arguments> parse_arguments(int argc, char **argv) {
       out.watch_pid = static_cast<DWORD>(std::strtoul(value.c_str(), nullptr, 10));
     } else if (name == "--chat" && (value == "1" || value == "2")) {
       out.chat = value[0] - '0';
+    } else if (name == "--codec" && (value == "s16le" || value == "adpcm")) {
+      out.use_adpcm = (value == "adpcm");
     } else return std::nullopt;
   }
   if (argc % 2 != 1 || out.host.empty() || !out.port) return std::nullopt;
@@ -546,11 +549,17 @@ public:
   RigmeshTransport() = default;
   ~RigmeshTransport() { disconnect(); }
 
+  void set_codec(bool use_adpcm) {
+    use_adpcm_ = use_adpcm;
+    enc_state_.reset();
+  }
+
   void adopt(RigmeshHandshake hs) {
     disconnect();
     sock_ = hs.sock;
     stream_id_ = hs.stream_id;
     seq_ = 0;
+    enc_state_.reset();
     rx_.clear();
     mixer_.clear();
   }
@@ -562,6 +571,7 @@ public:
     }
     rx_.clear();
     mixer_.clear();
+    enc_state_.reset();
     stream_id_ = 0;
   }
 
@@ -573,15 +583,22 @@ public:
     while (offset < samples.size()) {
       const std::size_t chunk = std::min<std::size_t>(rigmesh::kFrameSamples10ms, samples.size() - offset);
       rigmesh::RmadHeader h;
-      h.codec = rigmesh::kCodecS16le;
+      h.codec = use_adpcm_ ? rigmesh::kCodecImaAdpcm : rigmesh::kCodecS16le;
       h.channels = 1;
       h.stream_id = stream_id_;
       h.seq = ++seq_;
       h.sample_rate = rigmesh::kDefaultSampleRate;
       h.frame_count = static_cast<uint16_t>(chunk);
       h.pts_us = static_cast<uint64_t>(now_ms_val) * 1000ULL;
-      const std::string_view payload(reinterpret_cast<const char *>(samples.data() + offset),
-                                     chunk * sizeof(int16_t));
+      std::string adpcm_buf;
+      std::string_view payload;
+      if (use_adpcm_) {
+        adpcm_buf = rigmesh::encode_ima_adpcm(samples.data() + offset, chunk, enc_state_);
+        payload = adpcm_buf;
+      } else {
+        payload = std::string_view(reinterpret_cast<const char *>(samples.data() + offset),
+                                   chunk * sizeof(int16_t));
+      }
       auto rmad = rigmesh::encode_rmad(h, payload);
       auto wire = rmad ? rigmesh::make_wire_frame(channel, *rmad) : std::nullopt;
       if (wire) {
@@ -616,12 +633,17 @@ public:
     while (auto wf = rigmesh::take_wire_frame(rx_, wire_err)) {
       if (deafened) continue;
       auto decoded = rigmesh::decode_rmad(wf->rmad);
-      if (!decoded || decoded->first.codec != rigmesh::kCodecS16le || decoded->second.empty()) continue;
-      const std::size_t n = decoded->second.size() / sizeof(int16_t);
-      if (n == 0) continue;
-      std::vector<int16_t> pcm(n);
-      std::memcpy(pcm.data(), decoded->second.data(), n * sizeof(int16_t));
-      mixer_.push(decoded->first.stream_id, pcm.data(), n);
+      if (!decoded || decoded->second.empty()) continue;
+      if (decoded->first.codec == rigmesh::kCodecS16le) {
+        const std::size_t n = decoded->second.size() / sizeof(int16_t);
+        if (n == 0) continue;
+        std::vector<int16_t> pcm(n);
+        std::memcpy(pcm.data(), decoded->second.data(), n * sizeof(int16_t));
+        mixer_.push(decoded->first.stream_id, pcm.data(), n);
+      } else if (decoded->first.codec == rigmesh::kCodecImaAdpcm) {
+        auto pcm = rigmesh::decode_ima_adpcm(decoded->second, decoded->first.frame_count);
+        if (pcm && !pcm->empty()) mixer_.push(decoded->first.stream_id, pcm->data(), pcm->size());
+      }
     }
     if (wire_err) {
       disconnect();
@@ -638,6 +660,8 @@ private:
   SOCKET sock_ = INVALID_SOCKET;
   uint32_t stream_id_ = 0;
   uint32_t seq_ = 0;
+  bool use_adpcm_ = false;
+  rigmesh::ImaAdpcmState enc_state_;
   std::string rx_;
   rigmesh::SpeakerMixer mixer_;
 };
@@ -933,6 +957,7 @@ int main(int argc, char **argv) {
 
   WasapiAudio wasapi;
   RigmeshTransport rigmesh_tx;
+  rigmesh_tx.set_codec(args->use_adpcm);
   std::unique_ptr<RigmeshConnect> rigmesh_connect;
   std::optional<Token> rigmesh_token_cfg;
   bool rigmesh_wanted = false;
