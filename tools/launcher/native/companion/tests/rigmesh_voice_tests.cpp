@@ -67,6 +67,42 @@ int main() {
   rigmesh::scale_pcm_s16le(samples, 0);
   assert(samples[0] == 0 && samples[2] == 0);
 
+  // SpeakerMixer: additive multi-speaker mixing, saturation, unequal lengths, queue cap, clear.
+  {
+    rigmesh::SpeakerMixer mixer;
+    const std::vector<int16_t> s1 = {1000, 20000, -25000, 500};
+    const std::vector<int16_t> s2 = {2000, 20000, -20000};
+    mixer.push(1, s1.data(), s1.size());
+    mixer.push(2, s2.data(), s2.size());
+    assert(mixer.active_streams() == 2);
+    auto mixed = mixer.mix_available(100);
+    assert(mixed.size() == 4); // mixed simultaneously (max len), NOT concatenated (7)
+    assert(mixed[0] == 3000);
+    assert(mixed[1] == 32767);  // positive clamp
+    assert(mixed[2] == -32768); // negative clamp
+    assert(mixed[3] == 500);    // tail of longer speaker preserved
+    assert(mixer.active_streams() == 0);
+
+    // Volume scaling applied to summed signal; 0% drains queues to silence.
+    mixer.push(1, s1.data(), 2);
+    mixer.push(2, s2.data(), 2);
+    auto half = mixer.mix_available(50);
+    assert(half.size() == 2 && half[0] == 1500 && half[1] == 20000);
+    mixer.push(1, s1.data(), 2);
+    auto silent = mixer.mix_available(0);
+    assert(silent.size() == 2 && silent[0] == 0 && silent[1] == 0);
+    assert(mixer.active_streams() == 0);
+
+    // Per-speaker queue depth capped at kMaxQueuedSamplesPerSpeaker (100ms).
+    std::vector<int16_t> huge(rigmesh::kMaxQueuedSamplesPerSpeaker + 500, 123);
+    mixer.push(7, huge.data(), huge.size());
+    auto capped = mixer.mix_available(100, rigmesh::kMaxQueuedSamplesPerSpeaker + 500);
+    assert(capped.size() == rigmesh::kMaxQueuedSamplesPerSpeaker);
+    mixer.push(7, s1.data(), s1.size());
+    mixer.clear();
+    assert(mixer.active_streams() == 0);
+  }
+
   // Active channel selection rules.
   assert(rigmesh::active_channel(true, false, false, true, true, false, false) == 'p');
   assert(rigmesh::active_channel(true, false, false, true, true, false, true) == 't');

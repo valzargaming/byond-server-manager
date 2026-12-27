@@ -190,6 +190,35 @@ static void call_mix_tests() {
   replacement.people = {42, 43};
   replacement_mix.apply(replacement, game, 1000, 1003);
   check(replacement.events == std::vector<std::string>{"mute 43"}, "a returning peer gets the current mute again");
+
+  // Radio hear and radio_talk reach the Discord region mix as well.
+  GameState radio_game;
+  radio_game.ready = 1;
+  radio_game.speak = true;
+  radio_game.radio_talk = true;
+  radio_game.hear[42] = 40;
+  radio_game.radio_hear[42] = 100;
+  radio_game.radio_hear[44] = 100;
+  const Mix radio_mix = mix(radio_game, 1000, 1000, {42, 43, 44});
+  check(radio_mix.region_ptt, "radio_talk opens region PTT on Discord fallback");
+  check(radio_mix.region.at(42) == std::optional<float>(100.0f), "radio_hear takes max over quieter proximity");
+  check(!radio_mix.region.at(43).has_value(), "silent peer stays muted");
+  check(radio_mix.region.at(44) == std::optional<float>(100.0f), "out-of-sight radio speaker is unmuted");
+
+  // Transfer redirect parsing and SSRF-safe host check.
+  auto redir = parse_state(R"({"v":1,"gen":0,"ready":0,"redirect":{"host":"play.civ13.com","port":1715}})");
+  check(redir && redir->ready == 0 && redir->redirect && redir->redirect->host == "play.civ13.com" &&
+            redir->redirect->port == 1715,
+        "redirect state parses cleanly");
+  check(redirect_target_port("PLAY.CIV13.COM", 1714, redir->redirect) == std::optional<uint16_t>(uint16_t{1715}),
+        "same host (case-insensitive) retargets port");
+  check(!redirect_target_port("play.civ13.com", 1715, redir->redirect).has_value(),
+        "same port does not re-trigger redirect");
+  check(!redirect_target_port("play.civ13.com", 1714, GameState::Redirect{"evil.example", 1715}).has_value(),
+        "cross-host redirect is rejected (SSRF protection)");
+  check(redirect_target_port("127.0.0.1", 1714, GameState::Redirect{"localhost", 1716}) ==
+            std::optional<uint16_t>(uint16_t{1716}),
+        "loopback-to-loopback port redirect is allowed");
 }
 
 #ifdef _WIN32
