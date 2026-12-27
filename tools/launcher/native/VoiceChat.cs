@@ -55,19 +55,35 @@ public static class VoiceChat {
     // with the same key; the hint is not repeated.
     public static Process? Start(VerifiedGameServer verified, string exe, int gamePid, string key, TextWriter output, int chat = 0, bool restart = false) {
         try {
-            var voice = Process.Start(ServerCatalog.VoiceStart(verified, exe, gamePid, chat));
-            if (voice == null) throw new IOException("Voice chat did not start.");
-            voice.StandardInput.WriteLine(key);
-            if (chat > 0) voice.StandardInput.Flush();
-            else voice.StandardInput.Close();
-            output.WriteLine(restart ? "Voice chat started again." :
-                "Voice chat on: hold F5 to talk to players in sight, F6 for team radio. Change them in OOC > Keybindings." +
-                (chat > 0 ? " Team chat opens from the launcher while you are on a team." : "") +
-                (chat >= VoiceWire.Version ? " Voice in the launcher footer mutes, deafens and shows who is talking." : ""));
-            return voice;
+            return StartWithInfo(ServerCatalog.VoiceStart(verified, exe, gamePid, chat), key, output, chat, restart, "Voice chat on: hold F5 to talk to players in sight, F6 for team radio. Change them in OOC > Keybindings.");
         } catch (Exception e) when (e is IOException or System.ComponentModel.Win32Exception or InvalidOperationException) {
             output.WriteLine("Voice chat unavailable: " + e.Message + " The game is unaffected.");
             return null;
         }
+    }
+
+    // Starts the voice app for a web-client session against a verified IPv4 literal and port.
+    // The voice key goes only on stdin, never argv or logs.
+    public static Process? StartDirect(string resolvedIp, int port, string exe, string key, TextWriter output, int chat = 0, bool restart = false, int? watchPid = null) {
+        try {
+            return StartWithInfo(ServerCatalog.VoiceStartDirect(resolvedIp, port, exe, watchPid, chat), key, output, chat, restart, "Voice chat on (web client): hold F5 to talk to players in sight, F6 for team radio.");
+        } catch (Exception e) when (e is IOException or System.ComponentModel.Win32Exception or InvalidOperationException) {
+            output.WriteLine("Voice chat unavailable: " + e.Message + " The game is unaffected.");
+            return null;
+        }
+    }
+
+    private static Process StartWithInfo(ProcessStartInfo start, string key, TextWriter output, int chat, bool restart, string hint) {
+        if (!ValidKey(key)) throw new IOException("Voice key is malformed.");
+        var voice = Process.Start(start);
+        if (voice == null) throw new IOException("Voice chat did not start.");
+        voice.StandardInput.WriteLine(key);
+        if (chat > 0) voice.StandardInput.Flush();
+        else voice.StandardInput.Close();
+        output.WriteLine(restart ? "Voice chat started again." :
+            hint +
+            (chat > 0 ? " Team chat opens from the launcher while you are on a team." : "") +
+            (chat >= VoiceWire.Version ? " Voice in the launcher footer mutes, deafens and shows who is talking." : ""));
+        return voice;
     }
 }

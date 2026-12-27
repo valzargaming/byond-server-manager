@@ -73,6 +73,7 @@ public interface ILauncherPresence : IDisposable {
     void Browsing();
     // place: where the game says the player is now (GamePresence), or null for the joined world.
     void Playing(GameServer server, DateTimeOffset since, GamePresence.Place? place = null);
+    void PlayingWeb(WebClientActivityState state, DateTimeOffset since);
     void Clear();
 }
 
@@ -106,6 +107,11 @@ public sealed class DiscordPresence : ILauncherPresence {
     public void Playing(GameServer server, DateTimeOffset since, GamePresence.Place? place = null) {
         var (details, state) = GamePresence.Lines(server, place);
         Post(Activity(details, state, since));
+    }
+    public void PlayingWeb(WebClientActivityState state, DateTimeOffset since) {
+        ArgumentNullException.ThrowIfNull(state);
+        var (details, line, _) = WebClientPresence.Describe(state);
+        Post(Activity(details, line, state.Playing || state.Tab is "page" or "plan" ? since : null));
     }
     public void Clear() => Post(null);
 

@@ -32,6 +32,13 @@ internal sealed partial class LauncherWindow {
     private Uri? webClientPendingUri;
     private bool webClientInitializing, webClientReady, webClientDisposed;
     private bool startOnWebClient;
+    private WebClientActivityState? webClientState;
+    private DateTimeOffset webClientStateSince = DateTimeOffset.UtcNow;
+    private bool webClientBridgeSeen;
+    private string? webClientVoiceKey;
+    private string? webClientVoiceLand;
+    private bool webClientVoiceActive;
+    private VoiceSession? webClientVoiceSession;
 
     private void ConfigureWebView2LoaderPath() {
         if (webView2LoaderConfigured) return;
@@ -400,6 +407,7 @@ internal sealed partial class LauncherWindow {
             core.Settings.AreHostObjectsAllowed = false;
             core.Settings.IsZoomControlEnabled = true;
             core.Settings.AreDefaultContextMenusEnabled = true;
+            core.Settings.IsWebMessageEnabled = true;
 
             SyncWebClientTheme();
             WireWebClientEvents(core);
@@ -437,6 +445,20 @@ internal sealed partial class LauncherWindow {
     }
 
     private void WireWebClientEvents(CoreWebView2 core) {
+        core.WebMessageReceived += (_, e) => {
+            if (renderMode || webClientDisposed || IsDisposed) return;
+            if (!Uri.TryCreate(e.Source, UriKind.Absolute, out var source)
+                || !WebClientNavigation.SameOrigin(source, webClientOrigin))
+                return;
+            var message = WebClientBridge.Parse(e.WebMessageAsJson);
+            if (message is WebClientStateMessage stateMsg) {
+                webClientBridgeSeen = true;
+                ApplyWebClientState(stateMsg.State);
+            } else if (message is WebClientVoiceMessage voiceMsg) {
+                _ = HandleWebClientVoiceStateAsync(voiceMsg.Voice);
+            }
+        };
+
         core.NavigationStarting += (_, e) => {
             if (string.IsNullOrWhiteSpace(e.Uri)) return;
             if (!Uri.TryCreate(e.Uri, UriKind.Absolute, out var target)) {
@@ -445,6 +467,9 @@ internal sealed partial class LauncherWindow {
             }
             switch (WebClientNavigation.Decide(target, webClientOrigin, isNewWindow: false)) {
                 case WebClientNavigationAction.AllowInApp:
+                    webClientBridgeSeen = false;
+                    if (!WebClientNavigation.SameOrigin(target, webClientOrigin))
+                        StopWebClientVoice(notifyPage: false);
                     UpdateWebClientUrlLabel("Loading...");
                     break;
                 case WebClientNavigationAction.OpenByond:
@@ -508,6 +533,11 @@ internal sealed partial class LauncherWindow {
                 if (webClientOverlay != null) webClientOverlay.Visible = false;
                 navRail.SetStatus(webClientPage, Tone.Good);
                 UpdateWebClientUrlLabel();
+                if (WebClientNavigation.SameOrigin(webClientCurrentUri, webClientOrigin)) {
+                    SendWebClientHello();
+                    if (!webClientBridgeSeen && WebClientPresence.FromUrl(webClientCurrentUri, webClientOrigin) is { } inferred)
+                        ApplyWebClientState(inferred, fromUrlFallback: true);
+                }
                 return;
             }
             if (e.WebErrorStatus is CoreWebView2WebErrorStatus.OperationCanceled or CoreWebView2WebErrorStatus.ConnectionAborted) {
@@ -528,6 +558,8 @@ internal sealed partial class LauncherWindow {
         core.ProcessFailed += (_, e) => {
             if (webClientDisposed || IsDisposed) return;
             Console.WriteLine($"Web client browser process exited ({e.ProcessFailedKind}).");
+            StopWebClientVoice(notifyPage: false);
+            ClearWebClientPresence();
             ResetWebClientView();
             navRail.SetStatus(webClientPage, Tone.Bad);
             UpdateWebClientUrlLabel("Process stopped");
@@ -637,7 +669,169 @@ internal sealed partial class LauncherWindow {
 
     private void DisposeWebClient() {
         webClientDisposed = true;
+        StopWebClientVoice(notifyPage: false);
+        ClearWebClientPresence();
         ResetWebClientView();
+    }
+
+    private void PostWebClientJson(string json) {
+        if (renderMode || webClientDisposed || IsDisposed) return;
+        if (webClientView is not { IsDisposed: false, CoreWebView2: { } core }) return;
+        if (!Uri.TryCreate(core.Source, UriKind.Absolute, out var source)
+            || !WebClientNavigation.SameOrigin(source, webClientOrigin))
+            return;
+        try { core.PostWebMessageAsJson(json); }
+        catch (Exception e) when (e is InvalidOperationException or COMException) { }
+    }
+
+    private void SendWebClientHello() {
+        var voiceAvailable = OperatingSystem.IsWindows() && ageConfirmed && VoiceChat.Installed() != null;
+        PostWebClientJson(WebClientBridge.HelloJson(presence != null, voiceAvailable));
+    }
+
+    internal void OnWebClientSocialOrVoiceChanged() {
+        if (renderMode || webClientDisposed || IsDisposed) return;
+        if (webClientReady) SendWebClientHello();
+        SyncWebClientPresence();
+        if (webClientState is { Playing: true } state) {
+            if (CanUseWebClientVoice()) {
+                if (!webClientVoiceActive) RequestWebClientVoiceAttach(state);
+            } else if (webClientVoiceActive) {
+                StopWebClientVoice(notifyPage: true);
+            }
+        }
+    }
+
+    private bool CanUseWebClientVoice() =>
+        !renderMode && !webClientDisposed && !nativeGameRunning && OperatingSystem.IsWindows()
+        && ageConfirmed && VoiceChat.Installed() != null;
+
+    private void ApplyWebClientState(WebClientActivityState next, bool fromUrlFallback = false) {
+        var previous = webClientState;
+        var modeChanged = previous == null
+            || previous.Tab != next.Tab
+            || previous.GameId != next.GameId
+            || previous.Playing != next.Playing;
+        if (modeChanged) webClientStateSince = DateTimeOffset.UtcNow;
+        webClientState = next;
+        SyncWebClientPresence();
+
+        if (fromUrlFallback) {
+            if (!next.Playing && webClientVoiceActive) StopWebClientVoice(notifyPage: false);
+            return;
+        }
+
+        if (next.Playing && CanUseWebClientVoice()) {
+            var landChanged = webClientVoiceActive && !string.Equals(webClientVoiceLand, next.Land, StringComparison.OrdinalIgnoreCase);
+            if (!webClientVoiceActive || landChanged)
+                RequestWebClientVoiceAttach(next);
+        } else if (webClientVoiceActive) {
+            StopWebClientVoice(notifyPage: true);
+        }
+    }
+
+    private void SyncWebClientPresence() {
+        if (renderMode || webClientDisposed || IsDisposed || nativeGameRunning) return;
+        if (presence == null || webClientState == null) return;
+        if (!webClientReady) return;
+        presence.PlayingWeb(webClientState, webClientStateSince);
+    }
+
+    private void ClearWebClientPresence() {
+        webClientState = null;
+        webClientBridgeSeen = false;
+        if (!renderMode && !IsDisposed && !nativeGameRunning) presence?.Browsing();
+    }
+
+    private void RequestWebClientVoiceAttach(WebClientActivityState state) {
+        if (!CanUseWebClientVoice()) return;
+        StopWebClientVoice(notifyPage: false);
+        var key = VoiceChat.NewKey();
+        webClientVoiceKey = key;
+        webClientVoiceLand = state.Land;
+        webClientVoiceActive = true;
+        PostWebClientJson(WebClientBridge.VoiceAttachJson(key, ageConfirmed));
+    }
+
+    private async Task HandleWebClientVoiceStateAsync(WebClientVoiceState voice) {
+        if (renderMode || webClientDisposed || IsDisposed) return;
+        if (!voice.Attached) {
+            if (!string.IsNullOrWhiteSpace(voice.Error))
+                Console.WriteLine("Web client voice unavailable: " + voice.Error);
+            StopWebClientVoice(notifyPage: false);
+            return;
+        }
+        var key = webClientVoiceKey;
+        if (!webClientVoiceActive || !VoiceChat.ValidKey(key) || !CanUseWebClientVoice()) return;
+        if (string.IsNullOrWhiteSpace(voice.Host) || voice.Port is not ({ } port and >= 1 and <= 65535)) return;
+        if (!WebClientNavigation.IsAllowedByondHost(voice.Host, webClientOrigin)) {
+            Console.WriteLine($"Web client voice refused unapproved host '{voice.Host}'.");
+            return;
+        }
+        if (VoiceChat.Installed() is not { } exe) return;
+        var level = VoiceChat.DeclaredLevel(exe);
+        try {
+            string resolvedIp;
+            if (WebClientConfig.IsLoopbackHost(voice.Host)) {
+                resolvedIp = "127.0.0.1";
+            } else {
+                var endpoint = await Connection.ResolveHost(voice.Host);
+                resolvedIp = endpoint.Validate(voice.Host);
+            }
+            if (webClientDisposed || IsDisposed || !webClientVoiceActive || webClientVoiceKey != key) return;
+            var watchPid = Environment.ProcessId;
+            var process = VoiceChat.StartDirect(resolvedIp, port, exe, key!, Console.Out, level, restart: false, watchPid: watchPid);
+            if (process == null) return;
+            if (level <= 0) {
+                process.Dispose();
+                return;
+            }
+            var firstRun = VoiceRun.Attach(process, level);
+            VoiceRun? RestartWebVoice() {
+                if (!webClientVoiceActive || webClientVoiceKey != key || webClientDisposed || IsDisposed) return null;
+                var currentExe = VoiceChat.Installed();
+                var currentLevel = currentExe == null ? 0 : VoiceChat.DeclaredLevel(currentExe);
+                if (currentExe == null || currentLevel <= 0) return null;
+                var again = VoiceChat.StartDirect(resolvedIp, port, currentExe, key!, Console.Out, currentLevel, restart: true, watchPid: watchPid);
+                return again == null ? null : VoiceRun.Attach(again, currentLevel);
+            }
+            var session = new VoiceSession(
+                RestartWebVoice,
+                () => webClientVoiceActive && webClientVoiceKey == key && !webClientDisposed && !IsDisposed,
+                () => { },
+                firstRun);
+            webClientVoiceSession = session;
+            AttachVoice(session);
+        } catch (Exception e) when (e is IOException or Win32Exception or InvalidOperationException) {
+            Console.WriteLine($"Web client voice failed to connect to {voice.Host}:{port}: {e.Message}");
+        }
+    }
+
+    private void StopWebClientVoice(bool notifyPage) {
+        var wasActive = webClientVoiceActive;
+        webClientVoiceActive = false;
+        webClientVoiceKey = null;
+        webClientVoiceLand = null;
+        if (notifyPage && wasActive) PostWebClientJson(WebClientBridge.VoiceDetachJson());
+        var session = webClientVoiceSession;
+        webClientVoiceSession = null;
+        if (session == null) return;
+        try { session.Leave(); } catch (Exception) { }
+        if (ReferenceEquals(voiceSession, session)) {
+            voiceDialog?.Close();
+            voiceDialog = null;
+            voiceSession = null;
+            UpdateVoiceLink();
+        }
+        try { session.Dispose(); } catch (Exception) { }
+    }
+
+    private void OpenWebClientForJoinIntent(GameTarget target) {
+        if (renderMode || webClientPage == null) return;
+        var destination = WebClientPresence.TargetUrlForJoin(webClientOrigin, target);
+        Console.WriteLine($"BYOND is not set up; opening {target.Name} in the built-in web client ({destination.AbsoluteUri}).");
+        tabs.SelectedTab = webClientPage;
+        NavigateWebClient(destination);
     }
 }
 

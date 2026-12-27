@@ -138,6 +138,7 @@ internal sealed partial class LauncherWindow : Form {
     private DiscordDialog? discordDialog;
     // Discord's minimum age confirmed (DiscordAge.cs): every Discord feature waits for it.
     private bool ageConfirmed;
+    private bool nativeGameRunning;
     // What an action waits for. Region: the chosen region is idle. All: nothing (the group script skips a
     // busy region itself). AllIdle: every region is idle. Server: host.json's own server is idle. A Rescue
     // action (force stop) stays offered while its target is busy, because that is when a hung world needs it.
@@ -2347,6 +2348,7 @@ internal sealed partial class LauncherWindow : Form {
             voiceBox.Checked = VoiceChat.Installed() != null;
             voiceBox.Enabled = true;
             voiceBusy = false;
+            OnWebClientSocialOrVoiceChanged();
         }
     }
 
@@ -2427,6 +2429,7 @@ internal sealed partial class LauncherWindow : Form {
             presence?.Clear();
             presence?.Dispose();
             presence = null;
+            OnWebClientSocialOrVoiceChanged();
             return;
         }
         if (presence == null) {
@@ -2439,6 +2442,7 @@ internal sealed partial class LauncherWindow : Form {
             }
         }
         presence.Browsing();
+        OnWebClientSocialOrVoiceChanged();
     }
 
     private void AttachFriends(Social.FriendsSession? session) {
@@ -2618,6 +2622,10 @@ internal sealed partial class LauncherWindow : Form {
         Activate();
         var target = intent.Target;
         Console.WriteLine($"Discord asked to join {target.Name}.");
+        if (byond == null && !renderMode && startupDone && webClientPage != null) {
+            OpenWebClientForJoinIntent(target);
+            return;
+        }
         if (byond == null || busy || !startupDone) {
             notesLabel.Text = $"Discord asked to join {target.Name}. The launcher is busy: choose it and press Join when ready.";
             return;
@@ -2644,19 +2652,25 @@ internal sealed partial class LauncherWindow : Form {
     // "Playing" lasts while that DreamSeeker runs, then the launcher goes back to browsing.
     // With a presence session it follows the player's region and map as they travel.
     private async void WatchGame(Process game, GameServer server, GamePresence.Session? session = null) {
+        nativeGameRunning = true;
+        StopWebClientVoice(notifyPage: true);
         using (game) {
             var since = DateTimeOffset.UtcNow;
             presence?.Playing(server, since);
             using var stop = new CancellationTokenSource();
             var follow = session == null ? Task.CompletedTask : FollowPlayer(server, since, session, stop.Token);
             try { await game.WaitForExitAsync(); }
-            catch (InvalidOperationException) { return; }
+            catch (InvalidOperationException) { nativeGameRunning = false; return; }
             finally {
                 stop.Cancel();
                 try { await follow; } catch (OperationCanceledException) { }
             }
         }
-        if (!IsDisposed) presence?.Browsing();
+        nativeGameRunning = false;
+        if (!IsDisposed) {
+            if (webClientReady && webClientState != null) OnWebClientSocialOrVoiceChanged();
+            else presence?.Browsing();
+        }
         // A voice app that never started leaves nothing to tell the window the game closed.
         if (!IsDisposed) UpdateVoiceLink();
     }
@@ -2742,6 +2756,7 @@ internal sealed partial class LauncherWindow : Form {
                 if (OperatingSystem.IsWindows()) joinButtonBox.Visible = confirmed;
                 SetDiscordPresence(discordBox.Checked, false);
             }
+            OnWebClientSocialOrVoiceChanged();
         }
         UpdateDiscordLink();
     }

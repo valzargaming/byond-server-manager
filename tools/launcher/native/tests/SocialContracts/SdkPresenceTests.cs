@@ -71,6 +71,7 @@ internal static partial class SdkPresenceTests {
         internal readonly List<string> Calls = [];
         public void Browsing() => Calls.Add("browsing");
         public void Playing(GameServer server, DateTimeOffset since, GamePresence.Place? place = null) => Calls.Add("playing " + server.Name + (place == null ? "" : " in " + place.Region));
+        public void PlayingWeb(WebClientActivityState state, DateTimeOffset since) => Calls.Add("web " + state.Tab + " " + (state.GameName ?? "") + (state.Playing ? " playing" : ""));
         public void Clear() => Calls.Add("clear");
         public void Dispose() => Calls.Add("dispose");
     }
@@ -632,11 +633,41 @@ internal static partial class SdkPresenceTests {
         Check(!InviteText.Message.Any(char.IsControl) && Encoding.UTF8.GetByteCount(InviteText.Message) <= SocialWire.MaxInviteText, "The invite message does not fit.");
     }
 
+    private static void WebClientPresenceRoute() {
+        var clock = new Clock();
+        var channel = new Channel();
+        var pipe = new Pipe();
+        var presence = new SdkPresence(Profile(), new Factory(channel), clock, () => pipe, _ => { }, [], invites: true);
+        var catalogWeb = new WebClientActivityState("live", "civ13", "Civ13", "gaia", Playing: true, JoinUrl: "byond://play.valzargaming.com:1714");
+        presence.PlayingWeb(catalogWeb, DateTimeOffset.UnixEpoch);
+        for (var i = 0; i < 6; i++) presence.Pump();
+        Check(channel.Sent.Any(f => f.Op == CompanionOp.PublishJoin), "Playing a catalog server in the web client did not publish a Join party.");
+        var activity = SdkPresence.WebActivity(catalogWeb);
+        Check(activity.Details == "Playing Civ13" && activity.State == "Region: Gaia - Web client"
+            && activity.Party?.JoinSecret == JoinIntent.SecretFor(new GameTarget("ValZarGaming", 1714)),
+            "Web client Social SDK activity did not carry expected text and safe Join secret.");
+
+        // Non-catalog mode (e.g. Hotel Delphine): presence without a Join party.
+        var lounge = new WebClientActivityState("page", "hotel", "Hotel Delphine", "hotel", Playing: true, JoinUrl: null);
+        var loungeActivity = SdkPresence.WebActivity(lounge);
+        Check(loungeActivity.Details == "Playing Hotel Delphine" && loungeActivity.Party == null,
+            "Non-catalog web mode unexpectedly exposed a Join party.");
+
+        // Companion failure replays PlayingWeb onto the RPC fallback pipe.
+        presence.PlayingWeb(lounge, DateTimeOffset.UnixEpoch);
+        channel.Open = false;
+        presence.Pump();
+        Check(pipe.Calls.Any(c => c.StartsWith("web page Hotel Delphine playing", StringComparison.Ordinal)),
+            "Companion failure did not replay PlayingWeb onto the RPC fallback.");
+        presence.Dispose();
+    }
+
     internal static int Run() {
         assertions = 0; Secrets(); Wire(); Transport(); Route(); SettingsAndText();
         FriendsWire(); FriendsTransport(); FriendsModel(); FriendsRoute(); FriendsSettings();
         InvitesWire(); InvitesTransport(); InvitesModel(); InvitesRoute(); InvitesSettings();
         RelationsWire(); RelationsTransport(); RelationsModel(); LoadingStates(); IgnorePersistence(); MessageQueue(); RelationsRoute();
+        WebClientPresenceRoute();
         return assertions;
     }
 }

@@ -97,16 +97,31 @@ public static class ServerCatalog {
         var server = verified.Status;
         server.Target.Validate();
         var address = verified.Endpoint.Validate(server.Host);
+        return VoiceStartDirect(address, server.Port, voiceExe, gamePid, chat);
+    }
+
+    // Direct voice app launch for verified IPv4 + port (used by both Dream Seeker and the built-in web client).
+    public static ProcessStartInfo VoiceStartDirect(string resolvedIp, int port, string voiceExe, int? watchPid = null, int chat = 0) {
+        if (!System.Net.IPAddress.TryParse(resolvedIp, out var ip) || ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+            throw new IOException("Invalid resolved IPv4 voice address.");
+        if (port is < 1 or > 65535)
+            throw new IOException("Invalid voice port.");
         var start = new ProcessStartInfo(voiceExe) {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
             WorkingDirectory = Path.GetDirectoryName(voiceExe)!
         };
-        foreach (var arg in new[] { "--host", address.ToString(), "--port", server.Port.ToString(System.Globalization.CultureInfo.InvariantCulture),
-            "--watch-pid", gamePid.ToString(System.Globalization.CultureInfo.InvariantCulture) })
-            start.ArgumentList.Add(arg);
+        start.ArgumentList.Add("--host");
+        start.ArgumentList.Add(ip.ToString());
+        start.ArgumentList.Add("--port");
+        start.ArgumentList.Add(port.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        if (watchPid is > 0) {
+            start.ArgumentList.Add("--watch-pid");
+            start.ArgumentList.Add(watchPid.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
         if (chat > 0) {
             // Only the level the voice app declares (VoiceChat.DeclaredLevel): 1 team chat, 2 also voice controls.
-            start.ArgumentList.Add("--chat"); start.ArgumentList.Add(Math.Min(chat, VoiceWire.Version).ToString(System.Globalization.CultureInfo.InvariantCulture));
+            start.ArgumentList.Add("--chat");
+            start.ArgumentList.Add(Math.Min(chat, VoiceWire.Version).ToString(System.Globalization.CultureInfo.InvariantCulture));
             start.RedirectStandardOutput = true;
             start.StandardOutputEncoding = System.Text.Encoding.ASCII;
         }
