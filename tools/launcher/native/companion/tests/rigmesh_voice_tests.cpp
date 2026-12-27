@@ -5,6 +5,7 @@
 #include "../voice/voice_controls.hpp"
 
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -137,6 +138,84 @@ int main() {
 
   // Transport control line.
   assert(controls::transport_event("rigmesh") == "C13V 2 transport rigmesh");
+
+  // IMA-ADPCM codec: silence, 1 kHz sine wave SNR + 4x bandwidth reduction, odd counts,
+  // RMAD v1 framing roundtrip, malformed rejection, and SpeakerMixer integration.
+  {
+    rigmesh::ImaAdpcmState enc;
+    std::vector<int16_t> silence(rigmesh::kFrameSamples10ms, 0);
+    auto sil_enc = rigmesh::encode_ima_adpcm(silence.data(), silence.size(), enc);
+    assert(sil_enc.size() == rigmesh::kImaAdpcmHeaderSize + silence.size() / 2);
+    auto sil_dec = rigmesh::decode_ima_adpcm(sil_enc, silence.size());
+    assert(sil_dec.has_value() && sil_dec->size() == silence.size());
+    for (int16_t s : *sil_dec) assert(s == 0);
+
+    // 480-sample 10ms 1 kHz sine wave @ 48 kHz: 960B S16LE -> 244B ADPCM (240B nibble payload = 192 kbps).
+    std::vector<int16_t> sine(rigmesh::kFrameSamples10ms * 2);
+    for (std::size_t i = 0; i < sine.size(); ++i) {
+      sine[i] = static_cast<int16_t>(16000.0 * std::sin(2.0 * 3.14159265358979323846 * 1000.0 * i / 48000.0));
+    }
+    enc.reset();
+    // Frame 0 warms up step_index from 0; measure steady-state SNR on frame 1 (like real audio).
+    auto warm_adpcm = rigmesh::encode_ima_adpcm(sine.data(), rigmesh::kFrameSamples10ms, enc);
+    assert(warm_adpcm.size() == 244);
+    auto adpcm = rigmesh::encode_ima_adpcm(sine.data() + rigmesh::kFrameSamples10ms, rigmesh::kFrameSamples10ms, enc);
+    assert(adpcm.size() == 244); // 4B state header + 240B nibbles
+    assert(adpcm.size() * 4 <= rigmesh::kFrameSamples10ms * sizeof(int16_t) + 16);
+
+    rigmesh::RmadHeader ah;
+    ah.codec = rigmesh::kCodecImaAdpcm;
+    ah.channels = 1;
+    ah.stream_id = 99;
+    ah.seq = 1;
+    ah.sample_rate = 48000;
+    ah.frame_count = static_cast<uint16_t>(rigmesh::kFrameSamples10ms);
+    auto armad = rigmesh::encode_rmad(ah, adpcm);
+    assert(armad.has_value());
+    auto awire = rigmesh::make_wire_frame('p', *armad);
+    assert(awire.has_value());
+    std::string abuf = *awire;
+    bool aerr = false;
+    auto af = rigmesh::take_wire_frame(abuf, aerr);
+    assert(!aerr && af.has_value());
+    auto adec_rmad = rigmesh::decode_rmad(af->rmad);
+    assert(adec_rmad.has_value() && adec_rmad->first.codec == rigmesh::kCodecImaAdpcm);
+    auto adpcm_decoded = rigmesh::decode_ima_adpcm(adec_rmad->second, adec_rmad->first.frame_count);
+    assert(adpcm_decoded.has_value() && adpcm_decoded->size() == rigmesh::kFrameSamples10ms);
+
+    double sig_pow = 0.0, err_pow = 0.0;
+    for (std::size_t i = 0; i < rigmesh::kFrameSamples10ms; ++i) {
+      const double s = static_cast<double>(sine[rigmesh::kFrameSamples10ms + i]);
+      const double e = s - static_cast<double>((*adpcm_decoded)[i]);
+      sig_pow += s * s;
+      err_pow += e * e;
+    }
+    const double snr_db = 10.0 * std::log10(sig_pow / (err_pow + 1e-9));
+    std::printf("IMA-ADPCM 1kHz steady-state SNR: %.2f dB (244B/960B)\n", snr_db);
+    assert(snr_db > 25.0);
+
+    // Odd sample count + extreme saturation clamps.
+    std::vector<int16_t> odd = {32767, -32768, 12345};
+    enc.reset();
+    auto odd_enc = rigmesh::encode_ima_adpcm(odd.data(), odd.size(), enc);
+    assert(odd_enc.size() == rigmesh::kImaAdpcmHeaderSize + 2);
+    auto odd_dec = rigmesh::decode_ima_adpcm(odd_enc, odd.size());
+    assert(odd_dec.has_value() && odd_dec->size() == 3);
+
+    // Malformed payloads rejected.
+    assert(!rigmesh::decode_ima_adpcm(std::string("abc", 3)).has_value());
+    std::string bad_idx(8, '\0');
+    bad_idx[2] = 89; // step_index > 88
+    assert(!rigmesh::decode_ima_adpcm(bad_idx).has_value());
+    assert(!rigmesh::decode_ima_adpcm(odd_enc, 10).has_value()); // fewer bytes than expected_frames
+
+    // Decoded ADPCM streams mix cleanly in SpeakerMixer.
+    rigmesh::SpeakerMixer mixer;
+    mixer.push(1, adpcm_decoded->data(), 4);
+    mixer.push(2, sil_dec->data(), 4);
+    auto mixed = mixer.mix_available(100);
+    assert(mixed.size() == 4 && mixed[0] == (*adpcm_decoded)[0] && mixed[3] == (*adpcm_decoded)[3]);
+  }
 
   std::puts("rigmesh voice tests: OK");
   return 0;

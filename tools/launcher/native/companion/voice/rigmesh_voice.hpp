@@ -20,9 +20,11 @@ constexpr uint8_t kRmadVersion = 1;
 constexpr std::size_t kRmadHeaderSize = 32;
 constexpr uint16_t kRmadMaxPayload = 65535;
 constexpr uint8_t kCodecS16le = 0;
+constexpr uint8_t kCodecImaAdpcm = 1;
 constexpr uint32_t kDefaultSampleRate = 48000;
 constexpr std::size_t kFrameSamples10ms = 480;
 constexpr std::size_t kMaxWireFrame = 65600;
+constexpr std::size_t kImaAdpcmHeaderSize = 4;
 
 struct RmadHeader {
   uint8_t codec = kCodecS16le;
@@ -212,6 +214,128 @@ inline void scale_pcm_s16le(std::vector<int16_t> &samples, int volume_percent) {
     const int scaled = (static_cast<int>(s) * clamped) / 100;
     s = static_cast<int16_t>(std::clamp(scaled, -32768, 32767));
   }
+}
+
+// Standard DVI/IMA 4-bit ADPCM tables (192 kbps payload at 48 kHz mono vs 768 kbps S16LE).
+constexpr std::array<int, 16> kImaIndexTable = {
+    -1, -1, -1, -1, 2, 4, 6, 8,
+    -1, -1, -1, -1, 2, 4, 6, 8,
+};
+
+constexpr std::array<int, 89> kImaStepTable = {
+    7,     8,     9,     10,    11,    12,    13,    14,    16,    17,
+    19,    21,    23,    25,    28,    31,    34,    37,    41,    45,
+    50,    55,    60,    66,    73,    80,    88,    97,    107,   118,
+    130,   143,   157,   173,   190,   209,   230,   253,   279,   307,
+    337,   371,   408,   449,   494,   544,   598,   658,   724,   796,
+    876,   963,   1060,  1166,  1282,  1411,  1552,  1707,  1878,  2066,
+    2272,  2499,  2749,  3024,  3327,  3660,  4026,  4428,  4871,  5358,
+    5894,  6484,  7132,  7845,  8630,  9493,  10442, 11487, 12635, 13899,
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+};
+
+struct ImaAdpcmState {
+  int32_t predictor = 0;
+  int8_t step_index = 0;
+  void reset() {
+    predictor = 0;
+    step_index = 0;
+  }
+};
+
+inline uint8_t encode_ima_adpcm_nibble(int16_t sample, ImaAdpcmState &state) {
+  int step = kImaStepTable[static_cast<std::size_t>(std::clamp<int>(state.step_index, 0, 88))];
+  int32_t diff = static_cast<int32_t>(sample) - state.predictor;
+  uint8_t nibble = 0;
+  if (diff < 0) {
+    nibble = 8;
+    diff = -diff;
+  }
+  int32_t delta = step >> 3;
+  if (diff >= step) {
+    nibble |= 4;
+    diff -= step;
+    delta += step;
+  }
+  step >>= 1;
+  if (diff >= step) {
+    nibble |= 2;
+    diff -= step;
+    delta += step;
+  }
+  step >>= 1;
+  if (diff >= step) {
+    nibble |= 1;
+    delta += step;
+  }
+  if (nibble & 8) state.predictor -= delta;
+  else state.predictor += delta;
+  state.predictor = std::clamp<int32_t>(state.predictor, -32768, 32767);
+  state.step_index = static_cast<int8_t>(
+      std::clamp<int>(state.step_index + kImaIndexTable[nibble & 0x0Fu], 0, 88));
+  return nibble;
+}
+
+inline int16_t decode_ima_adpcm_nibble(uint8_t nibble, ImaAdpcmState &state) {
+  const int step = kImaStepTable[static_cast<std::size_t>(std::clamp<int>(state.step_index, 0, 88))];
+  int32_t delta = step >> 3;
+  if (nibble & 4) delta += step;
+  if (nibble & 2) delta += step >> 1;
+  if (nibble & 1) delta += step >> 2;
+  if (nibble & 8) state.predictor -= delta;
+  else state.predictor += delta;
+  state.predictor = std::clamp<int32_t>(state.predictor, -32768, 32767);
+  state.step_index = static_cast<int8_t>(
+      std::clamp<int>(state.step_index + kImaIndexTable[nibble & 0x0Fu], 0, 88));
+  return static_cast<int16_t>(state.predictor);
+}
+
+// Encodes mono S16LE samples into a self-contained IMA-ADPCM frame:
+// [predictor_le16 (2B)][step_index (1B)][reserved 0 (1B)][packed low-nibble-first 4-bit codes].
+inline std::string encode_ima_adpcm(const int16_t *samples, std::size_t count,
+                                    ImaAdpcmState &state) {
+  if (!samples || count == 0) return {};
+  const std::size_t data_bytes = (count + 1) / 2;
+  std::string out(kImaAdpcmHeaderSize + data_bytes, '\0');
+  auto *b = reinterpret_cast<uint8_t *>(out.data());
+  const int16_t pred = static_cast<int16_t>(std::clamp<int32_t>(state.predictor, -32768, 32767));
+  b[0] = static_cast<uint8_t>(static_cast<uint16_t>(pred) & 0xFFu);
+  b[1] = static_cast<uint8_t>((static_cast<uint16_t>(pred) >> 8) & 0xFFu);
+  b[2] = static_cast<uint8_t>(std::clamp<int>(state.step_index, 0, 88));
+  b[3] = 0;
+  for (std::size_t i = 0; i < count; ++i) {
+    const uint8_t nib = encode_ima_adpcm_nibble(samples[i], state);
+    if ((i & 1u) == 0u) b[kImaAdpcmHeaderSize + (i >> 1)] = nib;
+    else b[kImaAdpcmHeaderSize + (i >> 1)] |= static_cast<uint8_t>(nib << 4);
+  }
+  return out;
+}
+
+// Decodes a self-contained IMA-ADPCM frame payload back into mono S16LE samples.
+// Returns std::nullopt on truncated payload or out-of-range step index.
+inline std::optional<std::vector<int16_t>> decode_ima_adpcm(std::string_view payload,
+                                                            std::size_t expected_frames = 0,
+                                                            ImaAdpcmState *out_state = nullptr) {
+  if (payload.size() < kImaAdpcmHeaderSize) return std::nullopt;
+  const auto *b = reinterpret_cast<const uint8_t *>(payload.data());
+  const uint8_t step_idx = b[2];
+  if (step_idx > 88) return std::nullopt;
+  const std::size_t data_bytes = payload.size() - kImaAdpcmHeaderSize;
+  const std::size_t available = data_bytes * 2;
+  const std::size_t count = expected_frames > 0 ? (std::min)(expected_frames, available) : available;
+  if (expected_frames > available) return std::nullopt;
+  ImaAdpcmState state;
+  state.predictor = static_cast<int16_t>(static_cast<uint16_t>(b[0]) |
+                                         (static_cast<uint16_t>(b[1]) << 8));
+  state.step_index = static_cast<int8_t>(step_idx);
+  std::vector<int16_t> out(count, 0);
+  for (std::size_t i = 0; i < count; ++i) {
+    const uint8_t byte = b[kImaAdpcmHeaderSize + (i >> 1)];
+    const uint8_t nib = (i & 1u) == 0u ? (byte & 0x0Fu) : ((byte >> 4) & 0x0Fu);
+    out[i] = decode_ima_adpcm_nibble(nib, state);
+  }
+  if (out_state) *out_state = state;
+  return out;
 }
 
 constexpr std::size_t kMaxQueuedSamplesPerSpeaker = kDefaultSampleRate / 10; // 100ms cap
