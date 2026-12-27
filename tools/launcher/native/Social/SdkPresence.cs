@@ -124,7 +124,23 @@ public sealed class SdkPresence : ILauncherPresence {
         Set(activity, p => p.Playing(server, since, place));
     }
 
+    public void PlayingWeb(WebClientActivityState state, DateTimeOffset since) {
+        ArgumentNullException.ThrowIfNull(state);
+        var activity = WebActivity(state);
+        Social?.SetPlaying(activity.Party != null);
+        Set(activity, p => p.PlayingWeb(state, since));
+    }
+
     public void Clear() { Social?.SetPlaying(false); Set(null, p => p.Clear()); }
+
+    internal static LauncherPresence WebActivity(WebClientActivityState state) {
+        var (details, line, joinTarget) = WebClientPresence.Describe(state);
+        var secret = joinTarget == null ? null : JoinIntent.SecretFor(joinTarget);
+        var party = secret == null || joinTarget == null
+            ? null
+            : new PresenceParty("civ13-" + JoinIntent.Key(joinTarget), secret, 1, 100);
+        return new LauncherPresence(Fit(details), Fit(line), party);
+    }
 
     // Party size is the server's player count. Discord shows Join only while the
     // party has room and servers have no fixed cap, so the reported maximum is

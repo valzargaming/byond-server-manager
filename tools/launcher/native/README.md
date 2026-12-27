@@ -975,3 +975,16 @@ using Microsoft Edge WebView2 (`WebClient.cs`, `Gui/WebClientPage.cs`). Run
   `https://` / loopback URL stored in `web-client.json` (schema 1).
 - **Runtime fallback**: if the Microsoft Edge WebView2 Runtime is not installed,
   the tab offers a direct download link and an **Open in browser** button.
+- **Discord Social SDK presence & Join**: the embedded tab reports its mode and
+  active region over a same-origin WebView2 message bridge (`WebClientBridge.cs`,
+  with URL fallback for `/hotel/` and `/?view=hub`). Both the Social SDK companion
+  and RPC pipe publish bounded Rich Presence (and a safe catalog Join party when
+  playing a catalog server), without ever sending character names, ckeys, or
+  coordinates. When a Discord Join arrives on a PC without BYOND set up, the
+  launcher opens the built-in **Web client** tab instead.
+- **Voice chat & team chat**: when Discord's minimum age is confirmed and
+  `voice\civ13-voice.exe` is installed, entering play in the web client attaches
+  a fresh random voice key to the session and runs `civ13-voice.exe` against the
+  verified game address (supporting both Discord Social SDK voice lobbies and
+  Rigmesh RMAD v1 audio), wiring the footer's **Voice** controls and **Team chat**
+  dialogs automatically and detaching cleanly on stop or close.

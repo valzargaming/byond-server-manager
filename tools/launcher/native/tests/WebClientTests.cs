@@ -164,6 +164,84 @@ internal static class WebClientTests {
         catch (IOException) { rejectedIp = true; }
         Require(rejectedIp, "PrepareByondLaunch accepted non-IPv4 hostname instead of verified IP literal");
 
+        // Web client bridge parsing (Social SDK presence + voice handshakes).
+        var stateMsg = WebClientBridge.Parse("""{"type":"state","tab":"live","gameId":"civ13","gameName":"Civ13","land":"rail_yard","playing":true,"joinUrl":"byond://play.valzargaming.com:1714"}""") as WebClientStateMessage;
+        Require(stateMsg != null && stateMsg.State.Tab == "live" && stateMsg.State.GameId == "civ13"
+            && stateMsg.State.GameName == "Civ13" && stateMsg.State.Land == "rail_yard"
+            && stateMsg.State.Playing && stateMsg.State.JoinUrl == "byond://play.valzargaming.com:1714",
+            "valid bridge state message did not parse");
+
+        // Unsafe joinUrl is stripped cleanly without crashing.
+        var badJoin = WebClientBridge.Parse("""{"type":"state","tab":"live","gameId":"civ13","gameName":"Civ13","playing":true,"joinUrl":"javascript:alert(1)"}""") as WebClientStateMessage;
+        Require(badJoin != null && badJoin.State.JoinUrl == null, "unsafe joinUrl was not stripped");
+
+        // Malformed, oversized, or unknown bridge messages are ignored.
+        Require(WebClientBridge.Parse(null) == null && WebClientBridge.Parse("{not json") == null
+            && WebClientBridge.Parse("""{"type":"state","tab":"unknown"}""") == null
+            && WebClientBridge.Parse("""{"type":"evil"}""") == null
+            && WebClientBridge.Parse(new string('a', WebClientBridge.MaxMessageBytes + 1)) == null,
+            "invalid bridge message was accepted");
+
+        var voiceOk = WebClientBridge.Parse("""{"type":"voice_state","attached":true,"host":"Play.ValZarGaming.com","port":1714}""") as WebClientVoiceMessage;
+        Require(voiceOk != null && voiceOk.Voice.Attached && voiceOk.Voice.Host == "play.valzargaming.com" && voiceOk.Voice.Port == 1714,
+            "valid voice_state message did not parse");
+        Require(WebClientBridge.Parse("""{"type":"voice_state","attached":true,"host":"play.valzargaming.com"}""") == null,
+            "attached voice_state without port was accepted");
+        var voiceOff = WebClientBridge.Parse("""{"type":"voice_state","attached":false,"error":"Not supported"}""") as WebClientVoiceMessage;
+        Require(voiceOff != null && !voiceOff.Voice.Attached && voiceOff.Voice.Error == "Not supported",
+            "detached voice_state did not parse");
+
+        // Outbound bridge messages enforce age gate and key format.
+        var hello = WebClientBridge.HelloJson(presenceAvailable: true, voiceAvailable: true);
+        Require(hello.Contains("\"type\":\"launcher_hello\"") && hello.Contains("\"voice\":true"), "HelloJson missing expected fields");
+        var validKey = VoiceChat.NewKey();
+        var attachJson = WebClientBridge.VoiceAttachJson(validKey, ageConfirmed: true);
+        Require(attachJson.Contains("\"type\":\"voice_attach\"") && attachJson.Contains("\"age\":1") && attachJson.Contains(validKey),
+            "VoiceAttachJson missing expected fields");
+        var ageRefused = false;
+        try { WebClientBridge.VoiceAttachJson(validKey, ageConfirmed: false); } catch (InvalidOperationException) { ageRefused = true; }
+        Require(ageRefused, "VoiceAttachJson allowed attaching voice before age confirmation");
+        var badKeyRefused = false;
+        try { WebClientBridge.VoiceAttachJson("short", ageConfirmed: true); } catch (ArgumentException) { badKeyRefused = true; }
+        Require(badKeyRefused, "VoiceAttachJson accepted malformed voice key");
+        Require(WebClientBridge.VoiceDetachJson().Contains("\"type\":\"voice_detach\""), "VoiceDetachJson malformed");
+
+        // Rich Presence formatting, URL fallback inference, and Join catalog mapping.
+        var described = WebClientPresence.Describe(stateMsg!.State);
+        Require(described.Details == "Playing Civ13" && described.State == "Region: Rail Yard - Web client"
+            && described.JoinTarget == new GameTarget("ValZarGaming", 1714),
+            "WebClientPresence.Describe did not map playing state and catalog Join target");
+        var watching = WebClientPresence.Describe(new WebClientActivityState("live", "civ13", "Civ13", "gaia", Playing: false, JoinUrl: "byond://play.valzargaming.com:1714"));
+        Require(watching.Details == "Watching Civ13" && watching.JoinTarget == null,
+            "Watching state unexpectedly offered a Join target");
+        var hubDesc = WebClientPresence.Describe(new WebClientActivityState("hub", null, null, null, Playing: false, JoinUrl: null));
+        Require(hubDesc.Details == "In the launcher" && hubDesc.State == "Browsing game modes", "Hub presence wording changed");
+        var planDesc = WebClientPresence.Describe(new WebClientActivityState("plan", "civ13", "Civ13", null, Playing: false, JoinUrl: null));
+        Require(planDesc.Details == "Planning in Civ13" && planDesc.State == "Web client", "Planners presence wording changed");
+
+        Require(WebClientPresence.FromUrl(new Uri("https://discord-app.valzargaming.com/hotel/"), origin)?.GameName == "Hotel Delphine",
+            "URL fallback did not recognize /hotel/");
+        Require(WebClientPresence.FromUrl(new Uri("https://discord-app.valzargaming.com/?view=hub"), origin)?.Tab == "hub",
+            "URL fallback did not recognize ?view=hub");
+        Require(WebClientPresence.FromUrl(new Uri("https://discord.com/oauth2/authorize"), origin) == null,
+            "URL fallback accepted foreign origin");
+        Require(WebClientPresence.TargetUrlForJoin(origin, new GameTarget("ValZarGaming", 1714)).AbsoluteUri == "https://discord-app.valzargaming.com/",
+            "TargetUrlForJoin did not route ValZarGaming gate to live view");
+        Require(WebClientPresence.TargetUrlForJoin(origin, new GameTarget("ValZarGaming", 1715)).AbsoluteUri == "https://discord-app.valzargaming.com/?view=hub",
+            "TargetUrlForJoin did not route non-gate target to hub");
+
+        // Direct voice start command (for web client without Dream Seeker).
+        var voiceStart = ServerCatalog.VoiceStartDirect("72.218.249.221", 1714, @"C:\launcher\voice\civ13-voice.exe", watchPid: 4242, chat: 2);
+        Require(!voiceStart.UseShellExecute && voiceStart.RedirectStandardInput && voiceStart.RedirectStandardOutput
+            && voiceStart.ArgumentList.SequenceEqual(["--host", "72.218.249.221", "--port", "1714", "--watch-pid", "4242", "--chat", "2"]),
+            "VoiceStartDirect arguments mismatch");
+        var voiceStartNoPid = ServerCatalog.VoiceStartDirect("127.0.0.1", 1714, @"C:\launcher\voice\civ13-voice.exe", watchPid: null, chat: 0);
+        Require(voiceStartNoPid.ArgumentList.SequenceEqual(["--host", "127.0.0.1", "--port", "1714"]) && !voiceStartNoPid.RedirectStandardOutput,
+            "VoiceStartDirect without watchPid or chat mismatch");
+        var badVoiceHost = false;
+        try { ServerCatalog.VoiceStartDirect("play.valzargaming.com", 1714, @"C:\launcher\voice\civ13-voice.exe"); } catch (IOException) { badVoiceHost = true; }
+        Require(badVoiceHost, "VoiceStartDirect accepted unverified hostname");
+
         return assertions;
     }
 }
