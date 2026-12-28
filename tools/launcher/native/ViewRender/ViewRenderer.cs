@@ -20,9 +20,9 @@ public sealed record RenderResult(int Status, byte[]? Png, string? Error) {
 public delegate Task<(int Exit, string Error)> RenderRunner(string file, IReadOnlyList<string> arguments, string workingDirectory, TimeSpan limit, CancellationToken cancel);
 
 public sealed class ViewRenderer {
-    // civ13/byond-devtools main on 2026-12-21. Bump both together: TreeHash over src/** and package.json of that commit.
-    public const string DevtoolsCommit = "6ad45bc125203e6800467e90d58efaad0dd923fb";
-    public const string DevtoolsTreeHash = "152a059ee1be45d1569a45997e2de8d8f898f1c074a5fa8e519d6dc5a9e203af";
+    // civ13/byond-devtools main on 2026-12-26. Bump both together: TreeHash over src/** and package.json of that commit.
+    public const string DevtoolsCommit = "cd057cd99889a2bda088159ff4ae89348dabf860";
+    public const string DevtoolsTreeHash = "a70ed4cb6935d8e09be8a6837ad13eaa2ea7496e36ecb4b5cbeb0d40930b7b47";
     public const string DevtoolsFolder = "byond-devtools";
     public const int NodeMajor = 22;
     public const int MaxDumpBytes = 8 * 1024 * 1024;
