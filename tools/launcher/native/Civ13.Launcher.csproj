@@ -5,7 +5,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AssemblyName>Civ13</AssemblyName>
-    <Version>2.41.0</Version>
+    <Version>2.42.0</Version>
     <Company>Civ13</Company>
     <Product>Civ13 Launcher</Product>
     <Description>Portable Civ13 launcher with verified client and launcher updates</Description>
@@ -94,6 +94,7 @@
     <EmbeddedResource Include="WebPanel/www/index.html" LogicalName="webpanel/index.html" />
     <EmbeddedResource Include="WebPanel/www/panel.css" LogicalName="webpanel/panel.css" />
     <EmbeddedResource Include="WebPanel/www/panel.js" LogicalName="webpanel/panel.js" />
+    <EmbeddedResource Include="WebPanel/www/live-map.js" LogicalName="webpanel/live-map.js" />
   </ItemGroup>
   <ItemGroup Condition="'$(Civ13Gui)' == 'true'">
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4443.33" GeneratePathProperty="true" />

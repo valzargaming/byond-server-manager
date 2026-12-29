@@ -225,6 +225,7 @@ public sealed class PanelServer(PanelSettings settings, string stateDir, X509Cer
                 case "/": return Asset("index.html", "text/html; charset=utf-8");
                 case "/panel.css": return Asset("panel.css", "text/css; charset=utf-8");
                 case "/panel.js": return Asset("panel.js", "text/javascript; charset=utf-8");
+                case "/live-map.js": return Asset("live-map.js", "text/javascript; charset=utf-8");
                 case "/favicon.ico": return new PanelResponse(204, "text/plain", [], []);
                 case "/api/session": {
                     var device = Device(request);
@@ -272,9 +273,6 @@ public sealed class PanelServer(PanelSettings settings, string stateDir, X509Cer
             if (!request.Headers.TryGetValue("Content-Type", out var type) || type.Split(';')[0].Trim() != "application/json")
                 return PanelResponse.Error(415, "Send JSON.");
             if (Device(request) is not { } device) return PanelResponse.Error(401, "This phone is not paired.");
-            // The operator page has its own budget (PanelOperator.ReadsPerMinute reads plus region lists), apart from actions.
-            if (request.Path == "/api/operator" ? !AllowDeviceTry(device.Id + ":operator", 2 * PanelOperator.ReadsPerMinute) : !AllowDeviceTry(device.Id))
-                return PanelResponse.Error(429, "Too many requests from this phone. Wait a minute.");
             JsonObject body;
             try {
                 if (JsonNode.Parse(request.Body) is not JsonObject parsed) return PanelResponse.Error(400, "Send a JSON object.");
@@ -282,6 +280,15 @@ public sealed class PanelServer(PanelSettings settings, string stateDir, X509Cer
             } catch (JsonException) {
                 return PanelResponse.Error(400, "Send a JSON object.");
             }
+            var isWatch = request.Path == "/api/operator" && body["action"] is JsonValue actVal && actVal.TryGetValue<string>(out var actName) && actName is "watch-frame" or "watch-stop";
+            // The operator page has its own budget (PanelOperator.ReadsPerMinute reads plus region lists); live watch frames have their own higher bucket.
+            var allowed = isWatch
+                ? AllowDeviceTry(device.Id + ":watch", PanelOperator.WatchFramesPerMinute + 60)
+                : request.Path == "/api/operator"
+                    ? AllowDeviceTry(device.Id + ":operator", 2 * PanelOperator.ReadsPerMinute)
+                    : AllowDeviceTry(device.Id);
+            if (!allowed)
+                return PanelResponse.Error(429, "Too many requests from this phone. Wait a minute.");
             if (request.Path == "/api/operator")
                 return backend is IPanelOperator page ? await page.Operator(device, body) : PanelResponse.Error(404, "Not available.");
             return request.Path == "/api/prepare" ? await backend.Prepare(device, body) : backend.Act(device, body);

@@ -58,13 +58,44 @@ public sealed partial class PanelOperator {
     [GeneratedRegex(@"^[A-Za-z_][A-Za-z0-9_]{0,63}$")]
     private static partial Regex VarPattern();
 
-    // The regions the page can pick, with the world's port kept here.
-    public IReadOnlyList<(string Id, string Name, int Port)> Regions() {
-        if (host.Control?.Group is not { } group) return [];
-        try {
-            return [.. LocalHosting.GroupRegions(group).Where(region => region.Port is > 0 and < 65536).Select(region => (region.Id, region.Name, region.Port))];
-        } catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidDataException) { return []; }
+    private sealed record RegionEntry(string Id, string Name, int Port, string? TokenRoot, string GameDirectory);
+
+    // Every served group's regions (main world plus any also_serve games), each with its own token root and icon folder.
+    private IReadOnlyList<RegionEntry> RegionEntries() {
+        if (host.Control?.Group is not { } main) return [];
+        var list = new List<RegionEntry>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var groups = LocalHosting.ServedGroups(main).Groups;
+        foreach (var served in groups) {
+            IReadOnlyList<LocalHosting.GroupRegion> regions;
+            try { regions = LocalHosting.GroupRegions(served.Group); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidDataException) { continue; }
+            var tokenRoot = ConfigDir(served.Group.Config, "root");
+            var gameDir = ConfigDir(served.Group.Config, "source")
+                ?? ConfigDir(served.Group.Config, "game_directory")
+                ?? ConfigDir(served.Group.Config, "repo")
+                ?? host.GameDirectory;
+            var prefix = Path.GetFileNameWithoutExtension(served.Group.Config);
+            foreach (var region in regions) {
+                if (region.Port is <= 0 or >= 65536) continue;
+                var id = region.Id;
+                if (served.Group.Beside && seen.Contains(id)) {
+                    id = prefix + ":" + region.Id;
+                    if (id.Length > 32) id = id[..32];
+                }
+                if (!seen.Add(id)) continue;
+                var name = served.Group.Beside && !string.Equals(served.Name, region.Name, StringComparison.OrdinalIgnoreCase)
+                    ? served.Name + " - " + region.Name
+                    : region.Name;
+                list.Add(new RegionEntry(id, name, region.Port, tokenRoot, gameDir));
+            }
+        }
+        return list;
     }
+
+    // The regions the page can pick, with the world's port kept here.
+    public IReadOnlyList<(string Id, string Name, int Port)> Regions() =>
+        [.. RegionEntries().Select(region => (region.Id, region.Name, region.Port))];
 
     public JsonObject RegionList() => new() {
         ["regions"] = new JsonArray([.. Regions().Select(region => (JsonNode)new JsonObject {
@@ -86,13 +117,15 @@ public sealed partial class PanelOperator {
     }
 
     // One request to a region's world as the panel agent. Returns an error answer for the phone, or the result.
-    private async Task<(PanelResponse? Error, JsonNode? Result)> Ask(PanelDevice device, (string Id, string Name, int Port) region, string action, JsonObject args) {
-        if (Token() is not { } token) return (PanelResponse.Error(409, "The worlds have no key for the phone panel yet. The next daily update or a config apply on the PC writes it."), null);
+    private async Task<(PanelResponse? Error, JsonNode? Result)> Ask(PanelDevice device, (string Id, string Name, int Port) region, string action, JsonObject args, bool swift = false) {
+        if (Token(region.Id) is not { } token) return (PanelResponse.Error(409, "The worlds have no key for the phone panel yet. The next daily update or a config apply on the PC writes it."), null);
         var requestId = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
-        var query = "?" + string.Join("&", new[] {
+        var pairs = new List<(string, string)> {
             ("agent_control", "1"), ("agent", Agent), ("token", token), ("action", action), ("args", args.ToJsonString()),
             ("request_id", requestId), ("actor", device.Name + " phone"),
-        }.Select(pair => pair.Item1 + "=" + Uri.EscapeDataString(pair.Item2)));
+        };
+        if (swift) pairs.Add(("swift", "1"));
+        var query = "?" + string.Join("&", pairs.Select(pair => pair.Item1 + "=" + Uri.EscapeDataString(pair.Item2)));
         string reply;
         try {
             using var cancel = new CancellationTokenSource(Timeout);
@@ -304,12 +337,14 @@ public sealed partial class PanelOperator {
         "address_not_allowed" => "This world does not accept loopback lookups.",
         "response_too_large" => "That answer is too large for the phone. Narrow it down.",
         "not_found" or "bad_target" => "Not found. It may have moved, been deleted or logged out.",
+        "watch_gone" => "That live view has ended.",
+        "unknown_action" => "This world does not support that action yet. Update the world to use it.",
         "locked_var" => "That value is protected.",
         _ => detail.Length > 0 ? (detail.Length > 200 ? detail[..200] : detail) : "The world said no (" + code + ").",
     };
 
-    private string? Token() {
-        if (Root() is not { } root) return null;
+    private string? Token(string? regionId = null) {
+        if (RootFor(regionId) is not { } root) return null;
         var path = Path.Combine(root, TokenFile);
         try {
             var text = File.Exists(path) ? File.ReadAllText(path).Trim() : "";
@@ -317,28 +352,35 @@ public sealed partial class PanelOperator {
         } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
 
-    private DateTimeOffset TokenTime() {
-        if (Root() is not { } root) return DateTimeOffset.MinValue;
+    private DateTimeOffset TokenTime(string? regionId = null) {
+        if (RootFor(regionId) is not { } root) return DateTimeOffset.MinValue;
         var path = Path.Combine(root, TokenFile);
         try { return File.Exists(path) ? File.GetLastWriteTimeUtc(path) : DateTimeOffset.MinValue; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return DateTimeOffset.MinValue; }
     }
 
-    private string? Root() {
-        if (host.Control?.Group is not { } group) return null;
+    private string? RootFor(string? regionId) {
+        if (regionId != null && RegionEntries().FirstOrDefault(r => r.Id == regionId) is { TokenRoot: { } found })
+            return found;
+        return Root();
+    }
+
+    private string? Root() => host.Control?.Group is { } group ? ConfigDir(group.Config, "root") : null;
+
+    private static string? ConfigDir(string configPath, string key) {
         try {
-            using var document = JsonDocument.Parse(File.ReadAllText(group.Config));
-            return document.RootElement.ValueKind == JsonValueKind.Object && document.RootElement.TryGetProperty("root", out var value)
-                && value.ValueKind == JsonValueKind.String && value.GetString() is { Length: > 0 } root && Path.IsPathFullyQualified(root) ? Path.GetFullPath(root) : null;
+            using var document = JsonDocument.Parse(File.ReadAllText(configPath));
+            return document.RootElement.ValueKind == JsonValueKind.Object && document.RootElement.TryGetProperty(key, out var value)
+                && value.ValueKind == JsonValueKind.String && value.GetString() is { Length: > 0 } dir && Path.IsPathFullyQualified(dir) ? Path.GetFullPath(dir) : null;
         } catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return null; }
     }
 
-    private void Halt(string region, string why) { lock (gate) halted[region] = (TokenTime(), why); }
+    private void Halt(string region, string why) { lock (gate) halted[region] = (TokenTime(region), why); }
 
     private string? Halted(string region) {
         lock (gate) {
             if (!halted.TryGetValue(region, out var stop)) return null;
-            if (TokenTime() != stop.TokenTime) { halted.Remove(region); return null; }
+            if (TokenTime(region) != stop.TokenTime) { halted.Remove(region); return null; }
             return stop.Why;
         }
     }
