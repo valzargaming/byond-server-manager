@@ -215,6 +215,46 @@ int main() {
     mixer.push(2, sil_dec->data(), 4);
     auto mixed = mixer.mix_available(100);
     assert(mixed.size() == 4 && mixed[0] == (*adpcm_decoded)[0] && mixed[3] == (*adpcm_decoded)[3]);
+
+    // Cross-compatibility known-vector test against canonical rigmesh-audio
+    // (AudioSampleFormat::ImaAdpcm = 2, AudioPacketCodec::encode, ImaAdpcmCodec::encodeMonoBlock).
+    static_assert(rigmesh::kCodecS16le == 0);
+    static_assert(rigmesh::kCodecImaAdpcm == 2);
+    const std::vector<int16_t> kv_s1 = {0, 100, 1000, -500, 12345, -32768, 32767, -1234};
+    const std::vector<int16_t> kv_s2 = {4096, -4096, 0, 20000, -20000};
+    const std::string kv_b1("\x00\x00\x00\x00\x70\xf7\xf7\xf7", 8);
+    const std::string kv_b2("\x77\xfc\x38\x00\xf7\x72\x0f", 7);
+    const std::vector<int16_t> kv_d1 = {0, 11, 41, -22, 114, -179, 452, -905};
+    const std::vector<int16_t> kv_d2 = {2005, -4231, 226, 12383, -13676};
+    const std::string kv_rmad1_hdr(
+        "\x52\x4d\x41\x44\x01\x02\x01\x06\x01\x02\x03\x04\x00\x00\x00\x2a"
+        "\x00\x00\xbb\x80\x00\x08\x00\x00\x00\x00\x49\x96\x02\xd2\x00\x08",
+        32);
+
+    rigmesh::ImaAdpcmState kv_enc;
+    const std::string got_b1 = rigmesh::encode_ima_adpcm(kv_s1.data(), kv_s1.size(), kv_enc);
+    const std::string got_b2 = rigmesh::encode_ima_adpcm(kv_s2.data(), kv_s2.size(), kv_enc);
+    assert(got_b1 == kv_b1);
+    assert(got_b2 == kv_b2);
+
+    const auto got_d1 = rigmesh::decode_ima_adpcm(kv_b1, kv_s1.size());
+    const auto got_d2 = rigmesh::decode_ima_adpcm(kv_b2, kv_s2.size());
+    assert(got_d1.has_value() && *got_d1 == kv_d1);
+    assert(got_d2.has_value() && *got_d2 == kv_d2);
+
+    rigmesh::RmadHeader kv_h;
+    kv_h.codec = rigmesh::kCodecImaAdpcm;
+    kv_h.channels = 1;
+    kv_h.flags = 0x06; // FLAG_AEAD_AUTH | FLAG_DISCONTINUITY
+    kv_h.stream_id = 0x01020304u;
+    kv_h.seq = 42u;
+    kv_h.sample_rate = 48000u;
+    kv_h.frame_count = static_cast<uint16_t>(kv_s1.size());
+    kv_h.pts_us = 1234567890ULL;
+    const auto got_rmad1 = rigmesh::encode_rmad(kv_h, kv_b1);
+    assert(got_rmad1.has_value() && *got_rmad1 == kv_rmad1_hdr + kv_b1);
+    const auto dec_rmad1 = rigmesh::decode_rmad(kv_rmad1_hdr + kv_b1);
+    assert(dec_rmad1.has_value() && dec_rmad1->first.codec == 2 && dec_rmad1->second == kv_b1);
   }
 
   std::puts("rigmesh voice tests: OK");

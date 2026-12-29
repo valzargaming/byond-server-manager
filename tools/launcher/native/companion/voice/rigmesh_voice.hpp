@@ -19,8 +19,10 @@ constexpr std::array<uint8_t, 4> kRmadMagic = {'R', 'M', 'A', 'D'};
 constexpr uint8_t kRmadVersion = 1;
 constexpr std::size_t kRmadHeaderSize = 32;
 constexpr uint16_t kRmadMaxPayload = 65535;
+// Canonical rigmesh-audio AudioSampleFormat packet codes:
+// 0 = s16le, 1 = f32le, 2 = ima_adpcm, 3 = opus.
 constexpr uint8_t kCodecS16le = 0;
-constexpr uint8_t kCodecImaAdpcm = 1;
+constexpr uint8_t kCodecImaAdpcm = 2;
 constexpr uint32_t kDefaultSampleRate = 48000;
 constexpr std::size_t kFrameSamples10ms = 480;
 constexpr std::size_t kMaxWireFrame = 65600;
