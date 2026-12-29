@@ -174,7 +174,7 @@ public static class BoardAdvice {
             if (error.Contains("no staged build newer", StringComparison.OrdinalIgnoreCase))
                 return new("handover", text, "There was no newer build to install. Build update first if this region is behind.", [Build], ProblemSeverity.Waiting, stamp);
             if (error.Contains("deferred", StringComparison.OrdinalIgnoreCase))
-                return new("handover", text, "Nothing needed: it installs the update by itself once the region is empty and saved. To update now, use Save, update and restart.",
+                return new("handover", text, "Nothing needed: it installs the update by itself at a later check. To update now, use Save, update and restart.",
                     [Deploy], ProblemSeverity.Waiting, stamp);
             if (error.Contains("standby port", StringComparison.OrdinalIgnoreCase))
                 return new("handover", text, "Another program holds the standby port. Close it, then use Save, update and restart again.", [Deploy, Log], ProblemSeverity.NeedsYou, stamp);

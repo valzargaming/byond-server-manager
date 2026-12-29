@@ -72,9 +72,9 @@ public static class HostSettings {
         }
     }
 
-    // Update when empty: a region whose last player left and which has saved since builds the latest
-    // revision beside itself and attempts a standby handover (the group config's update_when_empty, on unless
-    // set false; shard_group.py RegionHost reads it at each check). New commits are only seen when the
+    // Automatic updates: a region that saves builds the latest revision beside itself and hands over to it, at once
+    // while empty and at most every occupied_update_minutes while people play (the group config's update_when_empty,
+    // on unless set false; shard_group.py RegionHost reads it at each check). New commits are only seen when the
     // group fetches its remote, so turning it on also points a group that does not at origin/master.
     public static bool UpdateWhenEmpty(HostGroup group) {
         var root = JsonNode.Parse(File.ReadAllText(group.Config));
@@ -99,6 +99,35 @@ public static class HostSettings {
         }
         WriteGroup(group, root, original);
         return followed;
+    }
+
+    // The least minutes between a region's updates while people play on it (occupied_update_minutes; 0: only when empty).
+    // A group without a players' warning never updates with players online.
+    public const int DefaultOccupiedUpdateMinutes = 120;
+
+    public static int OccupiedUpdateMinutes(HostGroup group) {
+        var root = JsonNode.Parse(File.ReadAllText(group.Config));
+        return ShutdownWarningSeconds(group) == 0 ? 0
+            : root?["occupied_update_minutes"] is JsonValue value && value.TryGetValue<int>(out var minutes) && minutes is >= 0 and <= 10080
+            ? minutes : DefaultOccupiedUpdateMinutes;
+    }
+
+    // One build that holds every land's map (the group config's shared_build, off unless set true). Offered only for a
+    // group that saves and compiles in one place (compile_source_region): shard_group.py refuses the key on any other.
+    public sealed record SharedBuildSetting(bool Offered, bool On);
+
+    public static SharedBuildSetting SharedBuild(HostGroup group) {
+        var root = JsonNode.Parse(File.ReadAllText(group.Config));
+        var saves = root?["persistent"] is not JsonValue persistent || !persistent.TryGetValue<bool>(out var value) || value;
+        var together = root?["compile_source_region"] is JsonValue source && source.TryGetValue<string>(out var id) && id.Length > 0;
+        return new SharedBuildSetting(saves && together, root?["shared_build"] is JsonValue shared && shared.TryGetValue<bool>(out var on) && on);
+    }
+
+    public static void SetSharedBuild(HostGroup group, bool on) {
+        if (on && !SharedBuild(group).Offered) throw new InvalidDataException("One build for all lands needs a group that saves and compiles in one place.");
+        var (root, original) = ReadGroup(group);
+        root["shared_build"] = on;
+        WriteGroup(group, root, original);
     }
 
     // Daily maintenance (the group config's "maintenance"; scripts/shard-group/daily_maintenance.py): at Time, host local

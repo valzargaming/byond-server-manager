@@ -1849,32 +1849,44 @@ internal sealed partial class LauncherWindow : Form {
         }
     }
 
-    // Update when empty (group config update_when_empty): once the last player leaves a region and it has saved,
-    // the host service builds the latest master beside it and attempts a standby handover. Applies at the next check.
-    private void ShowUpdateWhenEmpty() {
+    // Automatic updates (group config update_when_empty and shared_build): the host service builds the latest master beside
+    // each region and hands over to it, with players online too where the world saves. Applies at the next check.
+    private void ShowAutomaticUpdates() {
         if (host?.Control?.Group is not { } group) return;
         bool current, follows;
-        try { current = HostSettings.UpdateWhenEmpty(group); follows = HostSettings.FollowsRemote(group); }
+        int minutes;
+        HostSettings.SharedBuildSetting shared;
+        try { current = HostSettings.UpdateWhenEmpty(group); follows = HostSettings.FollowsRemote(group);
+            minutes = HostSettings.OccupiedUpdateMinutes(group); shared = HostSettings.SharedBuild(group); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) {
             HostLine("Could not read " + group.Config + ": " + e.Message);
             return;
         }
-        using var dialog = new Form { Text = "Update when empty", FormBorderStyle = FormBorderStyle.FixedDialog, MinimizeBox = false, MaximizeBox = false,
+        using var dialog = new Form { Text = "Automatic updates", FormBorderStyle = FormBorderStyle.FixedDialog, MinimizeBox = false, MaximizeBox = false,
             StartPosition = FormStartPosition.CenterParent, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(12) };
         var layout = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, AutoSize = true, WrapContents = false };
         layout.Controls.Add(new Label { AutoSize = true, MaximumSize = new Size(460, 0), Margin = new Padding(0, 0, 0, 8),
-            Text = "When the last player leaves a region and it has saved, the host service checks for new commits (every few minutes). " +
-                "If there are any, it builds them beside the running world, then hands the region over: the save is backed up, the new " +
-                "build loads it beside the old world, and only a load that succeeds takes over. A save the new code cannot read leaves the " +
-                "old world running. Players who join once the update has started do not stop it: they are warned, saved with the world " +
-                "and reconnected to the new build. " +
-                "The mainland keeps its existing build while asleep or recovering and updates only through a standby handover. " +
-                "Mainlands without save or handover support defer automatic updates. " +
-                "It never wipes a world. A TDM group, which does not save, updates between rounds: the battle takes the update with " +
-                "its next map, and an empty non-mainland barracks restarts onto it." +
-                (follows ? "" : " This group does not fetch yet, so turning it on also sets it to follow origin/master.") });
-        var enabled = new CheckBox { Text = "Update regions when they are empty", AutoSize = true, Checked = current };
+            Text = "The host service checks for new commits every few minutes and builds them beside the running worlds.\n\n" +
+                (minutes > 0
+                    ? "A region that saves then switches to the update, whether or not anyone is playing. Its players get the usual " +
+                        "warning, are saved with the world and reconnected. While people play, a region updates at most once every " + minutes + " minutes.\n\n"
+                    : "A region that saves switches to the update once it is empty. It does not update while people play, because the " +
+                        "players' warning or occupied_update_minutes is 0.\n\n") +
+                "If the update cannot load the save, the old world keeps running.\n\n" +
+                (minutes > 0
+                    ? "The gateway, the tutorial and other worlds that do not save count down for their players and then restart, " +
+                        "just as often. Their players have to rejoin. A server that plays rounds restarts only between two rounds."
+                    : "The gateway, the tutorial and other worlds that do not save restart instead, once they are empty. A TDM battle " +
+                        "updates between rounds.") +
+                (follows ? "" : "\n\nThis group does not fetch yet, so turning updates on also sets it to follow origin/master.") });
+        var enabled = new CheckBox { Text = "Update regions automatically", AutoSize = true, Checked = current };
         layout.Controls.Add(enabled);
+        var together = new CheckBox { Text = "Compile one build for all lands", AutoSize = true, Checked = shared.On };
+        if (shared.Offered) {
+            layout.Controls.Add(together);
+            layout.Controls.Add(new Label { AutoSize = true, MaximumSize = new Size(460, 0), Margin = new Padding(20, 0, 0, 0),
+                Text = "Every land then uses the same build, so an update compiles once instead of once for each land." });
+        }
         var buttons = new FlowLayoutPanel { AutoSize = true, Margin = new Padding(0, 10, 0, 0) };
         var save = new Button { Text = "Save", AutoSize = true, DialogResult = DialogResult.OK };
         var cancel = new Button { Text = "Cancel", AutoSize = true, DialogResult = DialogResult.Cancel };
@@ -1887,10 +1899,14 @@ internal sealed partial class LauncherWindow : Form {
         if (LauncherSkin.Show(dialog, this) != DialogResult.OK) return;
         try {
             var followed = HostSettings.SetUpdateWhenEmpty(group, enabled.Checked);
-            HostLine(!enabled.Checked ? "Update when empty off: regions take updates only from Save, update and restart or Update offline regions."
-                : "Update when empty on: regions move onto new commits once empty and saved." + (followed ? " The group now follows origin/master." : ""));
+            HostLine((enabled.Checked ? "Automatic updates on." : "Automatic updates off: regions update only in daily maintenance or when you start an update.")
+                + (followed ? " The group now follows origin/master." : ""));
+            if (shared.Offered && together.Checked != shared.On) {
+                HostSettings.SetSharedBuild(group, together.Checked);
+                HostLine(together.Checked ? "One build for all lands on, from the next update." : "One build for all lands off: each land compiles its own from the next update.");
+            }
         } catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidDataException) {
-            HostLine("Could not save Update when empty: " + e.Message);
+            HostLine("Could not save Automatic updates: " + e.Message);
         }
     }
 
@@ -1918,7 +1934,7 @@ internal sealed partial class LauncherWindow : Form {
                     "An admin who uses Cancel Planned Restart in the game keeps that region as it is until the next day. If this computer " +
                     "is off at the set time, maintenance still runs up to 90 minutes late; after that it waits for the next day.\n\n" +
                     "The quietest hours on this host have been 01:00 to 05:00."
-                : "This group does not save (TDM), so daily maintenance is not used. Its battle updates between rounds and its barracks when empty." });
+                : "This group does not save (TDM), so daily maintenance is not used. Its battle updates between rounds and its barracks after a battle has." });
         var enabled = new CheckBox { Text = "Run daily maintenance", AutoSize = true, Checked = current.Enabled, Enabled = current.Persistent };
         layout.Controls.Add(enabled);
         // Labels anchored Left only are centred on the row's height, so they line up with the boxes at any DPI.
@@ -1946,7 +1962,7 @@ internal sealed partial class LauncherWindow : Form {
         try {
             HostSettings.SetDailyMaintenance(group, enabled.Checked, chosen, (int)warning.Value);
             HostLine(enabled.Checked ? $"Daily maintenance on at {chosen} with a {(int)warning.Value}-minute countdown; the host service applies it within a minute."
-                : "Daily maintenance off: regions take updates only when empty or from Save, update and restart.");
+                : "Daily maintenance off: regions still take automatic updates and the updates you start.");
         } catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidDataException) {
             HostLine("Could not save Daily maintenance: " + e.Message);
         }
