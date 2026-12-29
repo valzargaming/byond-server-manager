@@ -256,6 +256,8 @@ public sealed class PanelBackend : IPanelBackend, IPanelOperator {
             "confirm-verb" => operatorPage.ConfirmVerb(device, body),
             "view" => Task.FromResult(operatorPage.View(device, body)),
             "view-result" => Task.FromResult(operatorPage.ViewResult(device, body)),
+            "watch-frame" => operatorPage.WatchFrame(device, body),
+            "watch-stop" => Task.FromResult(operatorPage.WatchStop(device, body)),
             _ => operatorPage.Read(device, body),
         };
     }

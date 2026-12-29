@@ -31,6 +31,7 @@ static class WebPanelTests {
         await Actions(root);
         await Operator(root);
         await OperatorView(root);
+        await OperatorWatch(root);
         await Https(root);
         Console.WriteLine($"PASS web panel: {assertions} assertions; home-subnet settings, automatic home networks, multi-address CA with discarded key, pairing codes/tries/revoke, strict request parsing, origin/host/cookie checks, certificate download only while pairing, status allowlist, cached board, phone actions (offer rules, Gateway hour, confirm, replay, expiry, busy, desktop-only refusals, unsaved deploy, bot, ack, interrupted receipts), operator reads (role, allowlist, argument checks, hidden types, stop on first unauthorized, read limit, loopback Topic framing), operator value changes (plain values, never-set names, confirm, changed-since-look refusal, one set_var, read-back, replay, expiry, write limit), operator verbs (PC list, refused names, offered by the world, arguments, confirm, job follow, output, replay, taken off the list), operator pictures (job and poll, owner only, handed over once, renderer details kept on the PC, role, target and radius checks, parts in order with pacing, view swapped mid-read, renderer errors, picture limit, stop on unauthorized), loopback HTTPS.");
         return assertions;
@@ -965,5 +966,184 @@ static class WebPanelTests {
         await wedgeBackend.Idle();
 
         _ = second;
+    }
+
+    // Minimal valid RGBA PNG with optional zTXt Description chunk for DMI tests.
+    private static byte[] MakeTestPng(int width, int height, byte r, byte g, byte b, byte a, string? description = null) {
+        using var ms = new MemoryStream();
+        ms.Write([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+        static void Chunk(MemoryStream dst, string type, byte[] data) {
+            Span<byte> len = stackalloc byte[4];
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(len, (uint)data.Length);
+            dst.Write(len);
+            var typeBytes = Encoding.ASCII.GetBytes(type);
+            dst.Write(typeBytes);
+            dst.Write(data);
+            dst.Write(new byte[4]); // CRC not checked by PanelDmi
+        }
+        var ihdr = new byte[13];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(ihdr.AsSpan(0, 4), (uint)width);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(ihdr.AsSpan(4, 4), (uint)height);
+        ihdr[8] = 8; ihdr[9] = 6; // 8-bit RGBA
+        Chunk(ms, "IHDR", ihdr);
+        if (description != null) {
+            using var zms = new MemoryStream();
+            zms.Write(Encoding.Latin1.GetBytes("Description"));
+            zms.WriteByte(0);
+            zms.WriteByte(0);
+            using (var z = new System.IO.Compression.ZLibStream(zms, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
+                z.Write(Encoding.Latin1.GetBytes(description));
+            Chunk(ms, "zTXt", zms.ToArray());
+        }
+        using (var idat = new MemoryStream()) {
+            using (var z = new System.IO.Compression.ZLibStream(idat, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true)) {
+                var row = new byte[1 + width * 4];
+                for (var x = 0; x < width; x++) { row[1 + x * 4] = r; row[1 + x * 4 + 1] = g; row[1 + x * 4 + 2] = b; row[1 + x * 4 + 3] = a; }
+                for (var y = 0; y < height; y++) z.Write(row);
+            }
+            Chunk(ms, "IDAT", idat.ToArray());
+        }
+        Chunk(ms, "IEND", []);
+        return ms.ToArray();
+    }
+
+    private static async Task OperatorWatch(string root) {
+        var dir = Path.Combine(root, "panel-watch");
+        var gameDir = Path.Combine(dir, "game");
+        var iconsDir = Path.Combine(gameDir, "icons");
+        var groupRoot = Path.Combine(dir, "group");
+        Directory.CreateDirectory(iconsDir);
+        Directory.CreateDirectory(groupRoot);
+
+        var dmiMeta = "# BEGIN DMI\nversion = 4.0\n\twidth = 2\n\theight = 2\nstate = \"floor\"\n\tdirs = 1\n\tframes = 1\n# END DMI\n";
+        var dmiBytes = MakeTestPng(2, 2, 10, 20, 30, 255, dmiMeta);
+        var dmiPath = Path.Combine(iconsDir, "turf.dmi");
+        File.WriteAllBytes(dmiPath, dmiBytes);
+
+        // PanelDmi & PanelSpriteCache checks
+        var decoded = PanelDmi.Decode(dmiBytes);
+        Require(decoded.Width == 2 && decoded.Height == 2 && decoded.FindState("floor") != null, "DMI metadata and dimensions decoded");
+        var sprite = decoded.SpriteOf(1, "floor");
+        Require(sprite != null && sprite["width"]!.GetValue<int>() == 2 && sprite["pictures"]!.AsArray().Count == 1, "DMI sprite sliced");
+        Require(PanelSpriteCache.IconPath(gameDir, "icons/turf.dmi") != null, "valid icon path allowed");
+        Require(PanelSpriteCache.IconPath(gameDir, "../secret.dmi") == null && PanelSpriteCache.IconPath(gameDir, "icons/a.txt") == null, "traversal and non-icon refused");
+
+        var cfg = Path.Combine(dir, "group.json");
+        File.WriteAllText(cfg, JsonSerializer.Serialize(new { root = groupRoot, regions = new object[] { new { id = "gaia", name = "Gaia", port = 5055 } } }));
+        File.WriteAllText(Path.Combine(groupRoot, PanelOperator.TokenFile), new string('d', 48));
+        var host = new HostProfile(gameDir, "civ13.dmb", 1714, null, null, new HostControl("/usr/bin/python3", Path.Combine(dir, "gaia_host.py"), Path.Combine(dir, "gaia.json"),
+            new HostGroup(cfg, Path.Combine(dir, "shard_group.py"), Path.Combine(dir, "deploy.bat"), Path.Combine(dir, "restart-host.bat"))));
+        var now = DateTimeOffset.Parse("2026-12-07T00:00:00Z");
+        var sent = new List<Dictionary<string, string>>();
+        var mode = "first";
+        var op = new PanelOperator(host, (_, query, _) => {
+            var q = query.TrimStart('?').Split('&').Select(part => part.Split('=', 2)).ToDictionary(p => p[0], p => Uri.UnescapeDataString(p[1]));
+            sent.Add(q);
+            var reqArgs = JsonNode.Parse(q["args"])!.AsObject();
+            if (mode == "same") {
+                return Task.FromResult(new JsonObject {
+                    ["ok"] = true, ["request_id"] = q["request_id"],
+                    ["result"] = new JsonObject { ["watch"] = 7, ["same"] = true },
+                }.ToJsonString());
+            }
+            if (mode == "gone") {
+                mode = "first";
+                return Task.FromResult(new JsonObject {
+                    ["ok"] = false, ["request_id"] = q["request_id"],
+                    ["error"] = "watch_gone", ["detail"] = "That watch has ended.",
+                }.ToJsonString());
+            }
+            var frameJson = new JsonObject {
+                ["region"] = new JsonArray(93, 93, 107, 107, 1),
+                ["center"] = new JsonArray(100, 100),
+                ["world_size"] = new JsonArray(255, 255, 2),
+                ["radius"] = 7,
+                ["reset"] = mode == "first" ? 1 : 0,
+                ["delta"] = 1,
+                ["flat"] = 1,
+                ["cells"] = new JsonArray(),
+                ["gone"] = new JsonArray(),
+                ["plane_masters"] = new JsonArray(),
+                ["appearances"] = mode == "first"
+                    ? new JsonArray(new JsonObject { ["icon"] = 1, ["icon_state"] = "floor", ["dir"] = 2, ["layer"] = 2, ["plane"] = 0, ["overlays"] = new JsonArray(), ["underlays"] = new JsonArray() })
+                    : new JsonArray(),
+                ["icons"] = mode == "first"
+                    ? new JsonArray(new JsonObject { ["source"] = "icons/turf.dmi" })
+                    : new JsonArray(),
+            }.ToJsonString();
+            var half = frameJson.Length / 2;
+            var part = reqArgs["part"] is JsonValue pv && pv.TryGetValue<int>(out var p) ? p : 1;
+            var chunk = part == 1 ? frameJson[..half] : frameJson[half..];
+            return Task.FromResult(new JsonObject {
+                ["ok"] = true, ["request_id"] = q["request_id"],
+                ["result"] = new JsonObject { ["watch"] = 7, ["frame"] = mode == "first" ? 1 : 2, ["part"] = part, ["parts"] = 2, ["text"] = chunk },
+            }.ToJsonString());
+        }, () => now);
+
+        var plain = new PanelDevice("w0000001", "Plain", now, false);
+        var admin = new PanelDevice("w0000002", "Admin", now, true);
+        Require((await op.WatchFrame(plain, JsonNode.Parse("{\"action\":\"watch-frame\",\"region\":\"gaia\",\"target\":\"ckey:ada\"}")!.AsObject())).Status == 403, "non-operator refused live watch");
+        Require((await op.WatchFrame(admin, JsonNode.Parse("{\"action\":\"watch-frame\",\"region\":\"gaia\",\"target\":\"bad\"}")!.AsObject())).Status == 400, "invalid watch target refused");
+
+        // First multi-part frame: icons stripped, sliced sprite attached, swift=1 sent.
+        var first = await op.WatchFrame(admin, JsonNode.Parse("{\"action\":\"watch-frame\",\"region\":\"gaia\",\"target\":\"ckey:ada\",\"radius\":7}")!.AsObject());
+        Require(first.Status == 200, "first watch frame ok");
+        var firstBody = JsonNode.Parse(first.Body)!.AsObject();
+        var watchId = firstBody["watch"]!.GetValue<string>();
+        var frameObj = firstBody["frame"]!.AsObject();
+        Require(frameObj["icons"] == null && frameObj["sprites"]!.AsArray().Count == 1, "raw icons stripped and sliced sprite attached");
+        Require(sent.Count == 2 && sent.All(q => q["action"] == "panel_watch" && q["swift"] == "1"), "multi-part watch used swift=1");
+
+        // Unchanged frame returns same=true immediately.
+        mode = "same";
+        var same = await op.WatchFrame(admin, JsonNode.Parse($"{{\"action\":\"watch-frame\",\"region\":\"gaia\",\"target\":\"turf:101,100,1\",\"watch\":\"{watchId}\"}}")!.AsObject());
+        Require(same.Status == 200 && JsonNode.Parse(same.Body)!["same"]!.GetValue<bool>(), "same frame pass-through");
+
+        // watch_gone auto-recovers transparently.
+        mode = "gone";
+        var recovered = await op.WatchFrame(admin, JsonNode.Parse($"{{\"action\":\"watch-frame\",\"region\":\"gaia\",\"target\":\"turf:102,100,1\",\"watch\":\"{watchId}\"}}")!.AsObject());
+        Require(recovered.Status == 200 && JsonNode.Parse(recovered.Body)!["frame"]!["sprites"]!.AsArray().Count == 1, "watch_gone auto-recovered");
+
+        // WatchStop succeeds.
+        Require(op.WatchStop(admin, new JsonObject { ["action"] = "watch-stop", ["watch"] = watchId }).Status == 200, "watch-stop ok");
+
+        // Multi-game also_serve: beside game appears in Regions() and uses its own panel-token.txt and source icons.
+        var besideRoot = Path.Combine(dir, "ps13-group");
+        var besideGame = Path.Combine(dir, "ps13-game");
+        Directory.CreateDirectory(Path.Combine(besideGame, "icons"));
+        Directory.CreateDirectory(besideRoot);
+        File.WriteAllBytes(Path.Combine(besideGame, "icons", "ps13.dmi"), dmiBytes);
+        var besideToken = new string('e', 48);
+        File.WriteAllText(Path.Combine(besideRoot, PanelOperator.TokenFile), besideToken);
+        var besideCfg = Path.Combine(dir, "pocket-stronghold.json");
+        File.WriteAllText(besideCfg, JsonSerializer.Serialize(new { root = besideRoot, source = besideGame, regions = new object[] { new { id = "ps13", name = "Pocket Stronghold", port = 5066 } } }));
+        File.WriteAllText(cfg, JsonSerializer.Serialize(new { root = groupRoot, regions = new object[] { new { id = "gaia", name = "Gaia", port = 5055 } }, also_serve = new[] { besideCfg } }));
+        Require(op.Regions().Any(r => r.Id == "ps13" && r.Port == 5066), "also_serve beside game listed in operator regions");
+        var besideSawToken = "";
+        var besideOp = new PanelOperator(host, (port, query, _) => {
+            var q = query.TrimStart('?').Split('&').Select(part => part.Split('=', 2)).ToDictionary(p => p[0], p => Uri.UnescapeDataString(p[1]));
+            besideSawToken = q["token"];
+            var fJson = new JsonObject {
+                ["region"] = new JsonArray(1, 1, 5, 5, 1), ["center"] = new JsonArray(3, 3), ["world_size"] = new JsonArray(50, 50, 1),
+                ["radius"] = 2, ["reset"] = 1, ["delta"] = 1, ["flat"] = 1, ["cells"] = new JsonArray(), ["gone"] = new JsonArray(), ["plane_masters"] = new JsonArray(),
+                ["appearances"] = new JsonArray(new JsonObject { ["icon"] = 1, ["icon_state"] = "floor", ["dir"] = 2, ["layer"] = 2, ["plane"] = 0, ["overlays"] = new JsonArray(), ["underlays"] = new JsonArray() }),
+                ["icons"] = new JsonArray(new JsonObject { ["source"] = "icons/ps13.dmi" }),
+            }.ToJsonString();
+            return Task.FromResult(new JsonObject {
+                ["ok"] = true, ["request_id"] = q["request_id"],
+                ["result"] = new JsonObject { ["watch"] = 1, ["frame"] = 1, ["part"] = 1, ["parts"] = 1, ["text"] = fJson },
+            }.ToJsonString());
+        }, () => now);
+        var besideResp = await besideOp.WatchFrame(admin, JsonNode.Parse("{\"action\":\"watch-frame\",\"region\":\"ps13\",\"target\":\"turf:3,3,1\",\"radius\":2}")!.AsObject());
+        Require(besideResp.Status == 200 && besideSawToken == besideToken && JsonNode.Parse(besideResp.Body)!["frame"]!["sprites"]!.AsArray().Count == 1,
+            "also_serve beside game uses its own token and source icon folder");
+
+        // PanelServer serves /live-map.js.
+        var (cert, ca, _) = PanelCertificates.Ensure(Path.Combine(dir, "certs"), IPAddress.Parse("192.168.1.8"), now);
+        using (cert) {
+            var server = new PanelServer(Home, Path.Combine(dir, "state"), cert, ca, new PanelBackend(host, Path.Combine(dir, "state"), clock: () => now), () => now);
+            var js = await server.Respond(Request("GET", "/live-map.js"), true);
+            Require(js.Status == 200 && js.ContentType.Contains("text/javascript") && Encoding.UTF8.GetString(js.Body).Contains("Civ13LiveMap"), "/live-map.js served");
+        }
     }
 }

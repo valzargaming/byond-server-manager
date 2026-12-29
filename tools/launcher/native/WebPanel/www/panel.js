@@ -907,7 +907,7 @@
   var tabs = $('tabs'), tabBoard = $('tab-board'), tabOp = $('tab-op'), boardPage = $('board-page');
   var opPage = $('op'), opNote = $('op-note'), opView = $('op-view');
   // seq drops answers that belong to an earlier region or sign-in; trail is the stack of open object views.
-  var op = { on: false, open: false, regions: null, region: '', seq: 0, trail: [], home: null, opening: false, verbs: null, looking: null, leaving: false, loads: 0, boardScroll: 0, opScroll: 0, homeScroll: 0 };
+  var op = { on: false, open: false, regions: null, region: '', seq: 0, trail: [], home: null, opening: false, verbs: null, looking: null, players: [], liveMap: null, leaving: false, loads: 0, boardScroll: 0, opScroll: 0, homeScroll: 0 };
 
   function isObj(value) { return !!value && typeof value === 'object' && !Array.isArray(value); }
   function whole(value, max) { return typeof value === 'number' && isFinite(value) && Math.floor(value) === value && value >= 1 && value <= max; }
@@ -1027,8 +1027,9 @@
   }
 
   function resetOperator() {
+    stopLiveMap(true);
     op.seq++;
-    op.on = false; op.regions = null; op.region = ''; op.trail = []; op.home = null; op.opening = false; op.verbs = null;
+    op.on = false; op.regions = null; op.region = ''; op.trail = []; op.home = null; op.opening = false; op.verbs = null; op.players = [];
     tabs.hidden = true;
     boardView.classList.remove('has-tabs');
     opView.textContent = '';
@@ -1047,6 +1048,8 @@
     checked.hidden = open;
     current(tabBoard, !open);
     current(tabOp, open);
+    if (!open) stopLiveMap(false);
+    else if (op.trail.length && op.trail[op.trail.length - 1].isLiveMap) resumeLiveMap();
     if (open && !op.home) { buildHome(); loadRegions(); }
     if (changed) scrollPage(open ? op.opScroll : op.boardScroll);
   }
@@ -1065,6 +1068,14 @@
     home.body = home.node.appendChild(el('div'));
     var world = section('World', 'h-op-world');
     home.world = world.appendChild(el('div'));
+    var mapBtn = el('button', 'act go wide', 'Open live map');
+    mapBtn.type = 'button';
+    mapBtn.addEventListener('click', function () {
+      var first = op.players.length ? playerTarget(op.players[0]) : null;
+      var firstLabel = op.players.length ? (str(op.players[0].mob && op.players[0].mob.name) || str(op.players[0].key) || str(op.players[0].ckey)) : '';
+      openLiveMap(first || 'turf:100,100,1', firstLabel || 'Map', mapBtn);
+    });
+    world.appendChild(mapBtn);
     home.body.appendChild(world);
     var players = section('Players', 'h-op-players');
     home.playersTitle = players.firstChild;
@@ -1125,9 +1136,11 @@
 
   function pickRegion(id) {
     if (id === op.region) return;
+    stopLiveMap(true);
     op.region = id;
     op.seq++;
     op.opening = false;
+    op.players = [];
     try { window.localStorage.setItem(REGION_KEY, id); } catch (e) { /* remembering is optional */ }
     showRegions();
     var home = op.home;
@@ -1166,6 +1179,7 @@
         : isObj(result) ? things(result.players || result.results || result.list || Object.keys(result).map(function (key) { return result[key]; }))
         : null;
       if (!rows) { fill(home.players, errorLine(NOT_UNDERSTOOD)); return; }
+      op.players = rows;
       home.playersTitle.textContent = 'Players (' + rows.length + ')';
       if (!rows.length) { fill(home.players, el('p', 'empty', 'Nobody is connected.')); return; }
       var items = el('ul', 'rows');
@@ -1370,11 +1384,14 @@
 
   function cut(depth) {
     if (depth >= op.trail.length) return;
+    var topWasLive = op.trail[op.trail.length - 1] && op.trail[op.trail.length - 1].isLiveMap;
     var from = op.trail[depth].from;
     if (ask && (ask.change || ask.verb)) dropAsk(); // the phone's Back button left the object a change or a verb was being confirmed on
     op.trail.length = depth;
     op.opening = false;
+    if (topWasLive) stopLiveMap(true);
     showTop();
+    if (op.trail.length && op.trail[op.trail.length - 1].isLiveMap) resumeLiveMap();
     scrollPage(depth ? op.trail[depth - 1].scroll : op.homeScroll);
     if (from && typeof from.focus === 'function') from.focus({ preventScroll: true });
   }
@@ -2111,6 +2128,13 @@
     if (look.busy) { go.setAttribute('aria-busy', 'true'); go.setAttribute('aria-disabled', 'true'); }
     go.addEventListener('click', function () { takeLook(view); });
 
+    if (window.Civ13LiveMap) {
+      var liveBtn = bar.appendChild(el('button', 'act go'));
+      liveBtn.type = 'button';
+      liveBtn.textContent = 'Live map';
+      liveBtn.addEventListener('click', function () { openLiveMap(view.target, view.name, liveBtn, look.radius); });
+    }
+
     if (look.shot || look.busy) {
       var frame = part.appendChild(el('figure', 'look-frame' + (look.busy ? ' taking' : '')));
       var square = frame.appendChild(el('div', 'look-square'));
@@ -2202,9 +2226,381 @@
     });
   }
 
+  // ---- Live draggable operator map (WebGL 2 incremental stream) ----
+
+  var LIVE_FRAME_MS = 85; // ~12 FPS steady polling cadence
+
+  function stopLiveMap(destroy) {
+    var lm = op.liveMap;
+    if (!lm) return;
+    lm.paused = true;
+    lm.runId++;
+    if (lm.raf) { cancelAnimationFrame(lm.raf); lm.raf = 0; }
+    if (destroy) {
+      if (lm.watchId) {
+        var wid = lm.watchId;
+        lm.watchId = null;
+        api('/api/operator', { action: 'watch-stop', watch: wid }).catch(function () {});
+      }
+      if (lm.onKey) { window.removeEventListener('keydown', lm.onKey); lm.onKey = null; }
+      if (lm.onVis) { document.removeEventListener('visibilitychange', lm.onVis); lm.onVis = null; }
+      op.liveMap = null;
+    }
+  }
+
+  function resumeLiveMap() {
+    var lm = op.liveMap;
+    if (!lm || !op.open) return;
+    if (!lm.userPaused && lm.paused) {
+      lm.paused = false;
+      lm.startLoop();
+    }
+  }
+
+  function openLiveMap(initialTarget, initialLabel, from, initialRadius) {
+    if (!window.Civ13LiveMap) return;
+    stopLiveMap(true);
+    var scroll = scrollNow();
+    if (op.trail.length) op.trail[op.trail.length - 1].scroll = scroll; else op.homeScroll = scroll;
+    var node = el('div');
+    var view = { target: initialTarget, name: 'Live map', node: node, from: from, scroll: 0, isLiveMap: true };
+    op.trail.push(view);
+    if (hist() && hist().pushState) { try { hist().pushState({ opDepth: op.trail.length }, ''); } catch (e) {} }
+    showTop();
+    scrollPage(0);
+
+    var LM = window.Civ13LiveMap;
+    var lm = op.liveMap = {
+      view: view,
+      region: op.region,
+      target: initialTarget || 'turf:100,100,1',
+      followLabel: /^turf:/.test(initialTarget || '') ? '' : (initialLabel || initialTarget || ''),
+      radius: LOOK_RADII.indexOf(initialRadius) >= 0 ? initialRadius : LOOK_RADII[0],
+      watchId: null,
+      paused: false,
+      userPaused: false,
+      runId: 0,
+      raf: 0,
+      changed: false,
+      scene: new LM.LiveScene(),
+      painter: null,
+      x: 100, y: 100, z: 1,
+      maxx: 255, maxy: 255, maxz: 1,
+      selectedTile: null,
+      onKey: null,
+      onVis: null
+    };
+
+    var wrap = el('div', 'livemap');
+    node.appendChild(trailNav(view));
+
+    // Top bar: player jump selector + refresh players + pause/resume
+    var bar = wrap.appendChild(el('div', 'livemap-bar'));
+    var jump = bar.appendChild(el('select', 'livemap-jump'));
+    jump.setAttribute('aria-label', 'Jump to player');
+    function fillPlayersSelect() {
+      jump.textContent = '';
+      var opt0 = el('option', null, op.players.length ? 'Jump to player...' : 'No players online');
+      opt0.value = '';
+      jump.appendChild(opt0);
+      op.players.forEach(function (p) {
+        var t = playerTarget(p);
+        if (!t) return;
+        var mob = isObj(p.mob) ? p.mob : {};
+        var label = (str(mob.name) || str(p.key) || str(p.ckey)) + (str(p.ckey) ? ' (' + str(p.ckey) + ')' : '');
+        var opt = el('option', null, label);
+        opt.value = t;
+        opt.dataset.label = str(mob.name) || str(p.key) || str(p.ckey);
+        if (t === lm.target) opt.selected = true;
+        jump.appendChild(opt);
+      });
+    }
+    fillPlayersSelect();
+    jump.addEventListener('change', function () {
+      if (!jump.value) return;
+      var sel = jump.options[jump.selectedIndex];
+      lm.target = jump.value;
+      lm.followLabel = sel ? (sel.dataset.label || sel.textContent) : jump.value;
+      lm.scene.panX = 0; lm.scene.panY = 0;
+      lm.selectedTile = null;
+      updateTileBar();
+      updateHud();
+      if (lm.userPaused) { lm.userPaused = false; lm.paused = false; pauseBtn.textContent = 'Pause'; lm.startLoop(); }
+      else lm.kick();
+    });
+
+    var refPlayers = bar.appendChild(el('button', 'act', 'Players'));
+    refPlayers.type = 'button';
+    refPlayers.title = 'Refresh player list';
+    refPlayers.addEventListener('click', function () {
+      refPlayers.disabled = true;
+      read('players').then(function (answer) {
+        refPlayers.disabled = false;
+        if (answer.gone || op.liveMap !== lm || answer.error) return;
+        var result = answer.data.result;
+        var rows = Array.isArray(result) ? things(result)
+          : isObj(result) ? things(result.players || result.results || result.list || Object.keys(result).map(function (k) { return result[k]; }))
+          : [];
+        op.players = rows;
+        fillPlayersSelect();
+      });
+    });
+
+    var pauseBtn = bar.appendChild(el('button', 'act', 'Pause'));
+    pauseBtn.type = 'button';
+    pauseBtn.addEventListener('click', function () {
+      lm.userPaused = !lm.userPaused;
+      pauseBtn.textContent = lm.userPaused ? 'Resume' : 'Pause';
+      if (lm.userPaused) { lm.paused = true; lm.runId++; }
+      else { lm.paused = false; lm.startLoop(); }
+      updateHud();
+    });
+
+    // Stage + WebGL canvas + HUD overlay
+    var stage = wrap.appendChild(el('div', 'livemap-stage'));
+    var canvas = stage.appendChild(el('canvas', 'livemap-canvas'));
+    canvas.tabIndex = 0;
+    canvas.setAttribute('aria-label', 'Live map view. Drag or use arrow keys to pan.');
+    var hud = stage.appendChild(el('div', 'livemap-hud'));
+    var hudLeft = hud.appendChild(el('span', 'livemap-badge', 'Connecting...'));
+    var hudRight = hud.appendChild(el('span', 'livemap-badge', ''));
+
+    try {
+      lm.painter = new LM.LivePainter(canvas);
+      lm.painter.onRestored = function () {
+        lm.scene.sprites.forEach(function (sp) { lm.painter.add(sp); });
+        lm.changed = true;
+      };
+    } catch (err) {
+      wrap.appendChild(errorLine('WebGL 2 is not available in this browser. Use "Take picture" on a player or object instead.'));
+      node.appendChild(wrap);
+      return;
+    }
+
+    // Bottom controls: radius chips + Z-level stepper
+    var controls = wrap.appendChild(el('div', 'livemap-controls'));
+    var sizes = controls.appendChild(el('div', 'look-sizes'));
+    sizes.appendChild(el('span', 'look-label', 'Radius'));
+    var radiusChips = LOOK_RADII.map(function (r) {
+      var chip = sizes.appendChild(el('button', 'chip', r));
+      chip.type = 'button';
+      chip.setAttribute('aria-pressed', r === lm.radius ? 'true' : 'false');
+      chip.addEventListener('click', function () {
+        if (lm.radius === r) return;
+        lm.radius = r;
+        radiusChips.forEach(function (c, i) { c.setAttribute('aria-pressed', LOOK_RADII[i] === r ? 'true' : 'false'); });
+        lm.kick();
+      });
+      return chip;
+    });
+
+    var zBox = controls.appendChild(el('div', 'livemap-z'));
+    var zDown = zBox.appendChild(el('button', 'act', 'Z-'));
+    zDown.type = 'button';
+    var zLabel = zBox.appendChild(el('span', 'livemap-z-val', 'Z 1'));
+    var zUp = zBox.appendChild(el('button', 'act', 'Z+'));
+    zUp.type = 'button';
+
+    function stepTo(nx, ny, nz) {
+      lm.x = Math.max(1, Math.min(lm.maxx, Math.round(nx)));
+      lm.y = Math.max(1, Math.min(lm.maxy, Math.round(ny)));
+      lm.z = Math.max(1, Math.min(lm.maxz, Math.round(nz)));
+      lm.target = 'turf:' + lm.x + ',' + lm.y + ',' + lm.z;
+      lm.followLabel = '';
+      jump.value = '';
+      updateHud();
+      lm.kick();
+    }
+
+    zDown.addEventListener('click', function () { if (lm.z > 1) stepTo(lm.x, lm.y, lm.z - 1); });
+    zUp.addEventListener('click', function () { if (lm.z < lm.maxz) stepTo(lm.x, lm.y, lm.z + 1); });
+
+    var tileBar = wrap.appendChild(el('div', 'livemap-tile'));
+    tileBar.hidden = true;
+    var tileText = tileBar.appendChild(el('span', 'mono'));
+    var tileInspect = tileBar.appendChild(el('button', 'act', 'Inspect tile'));
+    tileInspect.type = 'button';
+    tileInspect.addEventListener('click', function () {
+      if (!lm.selectedTile) return;
+      stopLiveMap(false);
+      openTarget('turf:' + lm.selectedTile[0] + ',' + lm.selectedTile[1] + ',' + lm.z, tileInspect, tileBar);
+    });
+
+    function updateTileBar() {
+      if (!lm.selectedTile) { tileBar.hidden = true; return; }
+      tileText.textContent = 'Tile ' + lm.selectedTile[0] + ', ' + lm.selectedTile[1] + ', ' + lm.z;
+      tileBar.hidden = false;
+    }
+
+    var errSlot = wrap.appendChild(el('div'));
+    wrap.appendChild(el('p', 'livemap-hint', 'Drag to pan around the map, tap a tile to inspect it, or pick a player above to follow them. Arrow keys / WASD also pan.'));
+    node.appendChild(wrap);
+
+    function updateHud() {
+      var mode = lm.followLabel ? 'Following ' + lm.followLabel : 'Free camera';
+      hudLeft.textContent = (lm.userPaused ? 'Paused - ' : '') + mode;
+      hudRight.textContent = lm.x + ', ' + lm.y + ', Z' + lm.z;
+      zLabel.textContent = 'Z ' + lm.z + (lm.maxz > 1 ? ' / ' + lm.maxz : '');
+      zDown.disabled = lm.z <= 1;
+      zUp.disabled = lm.z >= lm.maxz;
+    }
+    updateHud();
+
+    // Drag-to-pan (mouse + touch via Pointer Events) & tap-to-select-tile
+    var drag = null;
+    stage.addEventListener('pointerdown', function (e) {
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      stage.setPointerCapture(e.pointerId);
+      stage.classList.add('dragging');
+      drag = { id: e.pointerId, startX: e.clientX, startY: e.clientY, lastX: e.clientX, lastY: e.clientY, moved: false };
+    });
+    stage.addEventListener('pointermove', function (e) {
+      if (!drag || e.pointerId !== drag.id) return;
+      var dx = e.clientX - drag.lastX, dy = e.clientY - drag.lastY;
+      drag.lastX = e.clientX; drag.lastY = e.clientY;
+      if (!drag.moved && Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) > 6) drag.moved = true;
+      if (!drag.moved) return;
+      var rect = canvas.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      var scale = lm.scene.view / rect.width;
+      // Dragging right shifts the world right (camera moves left / west); dragging down shifts world down (camera moves north / +y in BYOND).
+      lm.scene.panX += dx * scale;
+      lm.scene.panY -= dy * scale;
+      var tileStepX = Math.trunc(lm.scene.panX / LM.TILE);
+      var tileStepY = Math.trunc(lm.scene.panY / LM.TILE);
+      if (tileStepX !== 0 || tileStepY !== 0) {
+        lm.scene.panX -= tileStepX * LM.TILE;
+        lm.scene.panY -= tileStepY * LM.TILE;
+        stepTo(lm.x - tileStepX, lm.y - tileStepY, lm.z);
+      }
+      lm.changed = true;
+    });
+    function endDrag(e) {
+      if (!drag || e.pointerId !== drag.id) return;
+      stage.classList.remove('dragging');
+      var wasMoved = drag.moved;
+      drag = null;
+      if (wasMoved) {
+        var remX = Math.round(lm.scene.panX / LM.TILE);
+        var remY = Math.round(lm.scene.panY / LM.TILE);
+        lm.scene.panX = 0; lm.scene.panY = 0;
+        if (remX !== 0 || remY !== 0) stepTo(lm.x - remX, lm.y - remY, lm.z);
+        lm.changed = true;
+      } else if (lm.scene.center) {
+        var rect = canvas.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          var px = (e.clientX - rect.left) / rect.width * lm.scene.view;
+          var py = (rect.bottom - e.clientY) / rect.height * lm.scene.view;
+          lm.selectedTile = lm.scene.tileAt(px, py, performance.now());
+          updateTileBar();
+        }
+      }
+    }
+    stage.addEventListener('pointerup', endDrag);
+    stage.addEventListener('pointercancel', endDrag);
+
+    // Keyboard panning (arrows / WASD) when live map is active
+    lm.onKey = function (e) {
+      if (op.liveMap !== lm || !op.open || lm.paused) return;
+      var tag = document.activeElement && document.activeElement.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      var dx = 0, dy = 0;
+      if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') dx = -1;
+      else if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') dx = 1;
+      else if (e.key === 'ArrowUp' || e.key === 'w' || e.key === 'W') dy = 1;
+      else if (e.key === 'ArrowDown' || e.key === 's' || e.key === 'S') dy = -1;
+      else return;
+      e.preventDefault();
+      stepTo(lm.x + dx * (e.shiftKey ? 3 : 1), lm.y + dy * (e.shiftKey ? 3 : 1), lm.z);
+    };
+    window.addEventListener('keydown', lm.onKey);
+
+    lm.onVis = function () {
+      if (op.liveMap !== lm) return;
+      if (document.hidden) stopLiveMap(false);
+      else if (op.open && op.trail.length && op.trail[op.trail.length - 1] === view) resumeLiveMap();
+    };
+    document.addEventListener('visibilitychange', lm.onVis);
+
+    // Render loop (requestAnimationFrame)
+    function drawLoop(now) {
+      if (op.liveMap !== lm || lm.paused) { lm.raf = 0; return; }
+      lm.raf = requestAnimationFrame(drawLoop);
+      if (!lm.scene.center) return;
+      if (!lm.changed && !lm.scene.moving(now)) return;
+      var dpr = Math.min(2, window.devicePixelRatio || 1);
+      var want = Math.max(1, Math.min(3, Math.ceil((canvas.clientWidth || 480) * dpr / lm.scene.view - 0.05)));
+      lm.painter.paint(lm.scene, now, lm.scene.view * want);
+      lm.changed = false;
+    }
+
+    // Network polling loop
+    var kickResolve = null;
+    lm.kick = function () { if (kickResolve) { var r = kickResolve; kickResolve = null; r(); } };
+    function waitNext(ms) {
+      return new Promise(function (resolve) {
+        var t = setTimeout(function () { if (kickResolve === done) kickResolve = null; resolve(); }, ms);
+        function done() { clearTimeout(t); resolve(); }
+        kickResolve = done;
+      });
+    }
+
+    lm.startLoop = function () {
+      var myRun = ++lm.runId;
+      if (!lm.raf) lm.raf = requestAnimationFrame(drawLoop);
+      (function poll() {
+        if (op.liveMap !== lm || lm.paused || myRun !== lm.runId) return;
+        var t0 = Date.now();
+        var req = { action: 'watch-frame', region: lm.region, target: lm.target, radius: lm.radius };
+        if (lm.watchId) req.watch = lm.watchId;
+        api('/api/operator', req).then(function (result) {
+          if (op.liveMap !== lm || lm.paused || myRun !== lm.runId) return;
+          if (result.status === 401) { stopLiveMap(true); showPair(UNPAIRED); return; }
+          if (!result.ok || !isObj(result.data)) {
+            var msg = errorText(result, 'The launcher answered with error ' + result.status + '.');
+            fill(errSlot, errorLine(msg));
+            waitNext(result.status === 409 || result.status === 404 ? 2500 : 1200).then(poll);
+            return;
+          }
+          fill(errSlot);
+          var data = result.data;
+          if (str(data.watch)) lm.watchId = str(data.watch);
+          if (isObj(data.frame)) {
+            var f = data.frame;
+            if (f.reset) lm.painter.clear();
+            var sps = Array.isArray(f.sprites) ? f.sprites : [];
+            for (var i = 0; i < sps.length; i++) { LM.unpack(sps[i]); lm.painter.add(sps[i]); }
+            lm.scene.apply(f, performance.now());
+            lm.changed = true;
+            if (Array.isArray(f.center) && f.center.length === 2) { lm.x = f.center[0]; lm.y = f.center[1]; }
+            if (Array.isArray(f.region) && f.region.length >= 5) lm.z = f.region[4];
+            if (Array.isArray(f.world_size) && f.world_size.length === 3) {
+              lm.maxx = f.world_size[0]; lm.maxy = f.world_size[1]; lm.maxz = f.world_size[2];
+            }
+            if (lm.followLabel && str(f.name) && !/^turf:/.test(lm.target)) lm.followLabel = str(f.name);
+            updateHud();
+          }
+          var elapsed = Date.now() - t0;
+          var delay = data.same ? Math.max(120, LIVE_FRAME_MS - elapsed) : Math.max(16, LIVE_FRAME_MS - elapsed);
+          waitNext(delay).then(poll);
+        }, function () {
+          if (op.liveMap !== lm || lm.paused || myRun !== lm.runId) return;
+          fill(errSlot, errorLine(unreachable()));
+          waitNext(1500).then(poll);
+        });
+      })();
+    };
+
+    lm.startLoop();
+  }
+
   function opReload() {
     if (!op.home) return;
     live.textContent = 'Refreshing...';
+    if (op.trail.length && op.trail[op.trail.length - 1].isLiveMap) {
+      if (op.liveMap) op.liveMap.kick();
+      return;
+    }
     if (op.trail.length) reloadView(op.trail[op.trail.length - 1]); else loadRegions();
   }
 
