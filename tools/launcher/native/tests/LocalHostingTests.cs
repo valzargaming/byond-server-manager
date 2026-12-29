@@ -381,6 +381,15 @@ static class LocalHostingTests {
         automatic = LocalHosting.GroupStatus(host.Control!, false, LiveStatus, sampleTime.AddSeconds(5), notBefore: sampleTime);
         Require(cliCalls == 7 && automatic.SampledAt == sampleTime.AddSeconds(1) && !HostBoard.BusyRegions(automatic.Output).Contains("gaia"),
             "a more recent host snapshot must still report a settled operation without probing live");
+        // Rapid same-length edits to group.Config must never return stale cached regions.
+        var cachedConfigText = File.ReadAllText(groupConfig);
+        File.WriteAllText(groupConfig, "{\"root\":\"C:/regions\",\"group\":\"earth\",\"regions\":[{\"id\":\"gaia\",\"name\":\"Gaia\"},{\"id\":\"deep\",\"name\":\"Deep\"}]}");
+        var beforeRegions = LocalHosting.GroupRegions(host.Control!.Group!);
+        Require(beforeRegions.Count == 2 && beforeRegions[0].Name == "Gaia", "initial cached group regions");
+        File.WriteAllText(groupConfig, "{\"root\":\"C:/regions\",\"group\":\"earth\",\"regions\":[{\"id\":\"gaia\",\"name\":\"Gaea\"},{\"id\":\"deep\",\"name\":\"Deep\"}]}");
+        var afterRegions = LocalHosting.GroupRegions(host.Control!.Group!);
+        Require(afterRegions.Count == 2 && afterRegions[0].Name == "Gaea", "same-length rapid edit invalidated group config cache");
+        File.WriteAllText(groupConfig, cachedConfigText);
         Require(LocalHosting.GroupStep(host.Control!, "fresh-world", "gaia", null, "gaia").ArgumentList.SequenceEqual(
             new[] { "-I", "-B", shard, "--config", groupConfig, "fresh-world", "--region", "gaia", "--confirm-region", "gaia" }), "fresh world explicit region confirmation argv");
         foreach (var (selected, confirmation) in new (string?, string?)[] { (null, null), ("gaia", null), ("gaia", "deep"), ("gaia", "GAIA") })
@@ -985,6 +994,10 @@ static class LocalHostingTests {
             !HostBoard.DeployBuilding(true, "[3/5] Handing region gaia over to the new build") &&
             !HostBoard.DeployBuilding(false, "[3/5] Waiting for region gaia to finish its handover..."),
             "the staging-only gate ends before handover, including a resumed deploy");
+        Require(HostBoard.DeployPhase("Starting deploy...", "[1/5] Updating the source checkout...") == "[1/5] Updating the source checkout..." &&
+            HostBoard.DeployPhase("[1/5] Updating the source checkout...", "compiler output") == "[1/5] Updating the source checkout..." &&
+            HostBoard.DeployPhase("[1/5] Updating the source checkout...", "[2/5] " + new string('x', 120)) is { Length: <= 99 } clipped && clipped.EndsWith("..."),
+            "deploy phase tracks [N/5] headlines and clips long lines");
         var board = HostBoard.Regions(boardStatus, behindNow, "gaia");
         RegionCard Row(string id) => board.Single(card => card.Id == id);
         Require(board.Count == 8 && board[0].Id == "gaia" && board[7].Id == "lost", "board rows: " + board.Count);

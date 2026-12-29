@@ -92,6 +92,9 @@ public sealed class PanelBoard(HostProfile host, PanelRunners runners, Func<Date
         if (host.Control is not { } control)
             return new PanelSnapshot(PanelStatus.Project([], [], null, "This launcher has no server control configured (host.json control)."), [], new HashSet<string>(), null, null);
         StartCheck(control);
+        // Probe bot and translator in parallel with group status so sequential subprocesses do not push past WaitFor.
+        var botTask = host.Bot != null ? Task.Run(BotState) : Task.FromResult<ExtraState?>(null);
+        var translatorTask = control.Group != null ? Task.Run(() => TranslatorState(control)) : Task.FromResult<ExtraState?>(null);
         var cards = new List<RegionCard>();
         var gateways = new HashSet<string>();
         MaintenanceState? maintenance = null;
@@ -126,7 +129,8 @@ public sealed class PanelBoard(HostProfile host, PanelRunners runners, Func<Date
                 other = lines;
             } catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidDataException) { }
         }
-        return new PanelSnapshot(PanelStatus.Project(cards, other, checkedAt, problem), cards, gateways, BotState(), TranslatorState(control), maintenance);
+        return new PanelSnapshot(PanelStatus.Project(cards, other, checkedAt, problem), cards, gateways,
+            botTask.GetAwaiter().GetResult(), translatorTask.GetAwaiter().GetResult(), maintenance);
     }
 
     private ExtraState? BotState() {

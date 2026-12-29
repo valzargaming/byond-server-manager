@@ -101,6 +101,8 @@ internal sealed partial class LauncherWindow : Form {
     private FlowLayoutPanel? groupRow;
     private Action<IReadOnlyList<LocalHosting.GroupRegion>>? fillRegions;
     private bool fillingGroups, readingOtherGroups;
+    private DateTime lastOtherGroupsReadUtc = DateTime.MinValue;
+    private static readonly TimeSpan OtherGroupsThrottle = TimeSpan.FromSeconds(15);
     private ILauncherPresence? presence;
     // Drives SdkPresence on the UI thread; only runs while the companion route is in use.
     private readonly System.Windows.Forms.Timer presencePump = new() { Interval = 100 };
@@ -156,6 +158,7 @@ internal sealed partial class LauncherWindow : Form {
     private bool groupScriptRunning, groupDeployBuilding;
     private CancellationTokenSource? groupScriptCancel;
     private Button? hostScriptCancel;
+    private Label? hostScriptStatus;
     // Busy is tracked per region, so one region's start or save never locks the others' buttons.
     // busyRegions: regions the last status says run an action or a handover. actingRegions: regions a
     // launcher request is being sent for right now. actingAll: an every-region request is being sent.
@@ -604,6 +607,8 @@ internal sealed partial class LauncherWindow : Form {
             UiChrome.MakeDanger(hostScriptCancel);
             hostScriptCancel.Click += (_, _) => CancelGroupScript();
             all.Controls.Add(hostScriptCancel);
+            hostScriptStatus = new Label { AutoSize = true, ForeColor = StatusPaint.Muted, Margin = new Padding(2, 8, 6, 3), Visible = false, UseMnemonic = false };
+            all.Controls.Add(hostScriptStatus);
             topStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             topStack.Controls.Add(all);
         }
@@ -1363,27 +1368,34 @@ internal sealed partial class LauncherWindow : Form {
         lastBusyRegions = 0;
         serverBusy = hostControlBusy = false;
         otherGroups.Text = "";
+        lastOtherGroupsReadUtc = DateTime.MinValue;
         fillRegions?.Invoke(regions);
         hostBoard?.ShowCards([], null, "");
         hostBoard?.ShowMessage($"Checking {served.Name}...", false);
         ShowUpdatesGroup();
         ApplyHostGates();
         _ = RefreshHostState(live: false);
-        _ = CheckAllUpdates();
+        _ = RequestServerUpdateCheck(force: true);
     }
 
     // One line on the groups that are not shown, so trouble there is not missed, and the main world's maintenance is
     // still followed. A fresh snapshot of the host service answers without running a script.
     private async Task ReadOtherGroups() {
         if (servedGroups.Count < 2 || readingOtherGroups || hostMain?.Control is not { } control) return;
+        if (DateTime.UtcNow - lastOtherGroupsReadUtc < OtherGroupsThrottle) return;
         readingOtherGroups = true;
         var shown = host;
         try {
-            var lines = new List<string>();
-            foreach (var served in servedGroups.Where(served => served.Group.Config != shown?.Control?.Group?.Config).ToList()) {
+            var targets = servedGroups.Where(served => served.Group.Config != shown?.Control?.Group?.Config).ToList();
+            var results = await Task.WhenAll(targets.Select(served => Task.Run(() => {
                 var output = "";
-                try { (_, output, _) = await Task.Run(() => LocalHosting.GroupStatus(control with { Group = served.Group }, false)); }
+                try { (_, output, _) = LocalHosting.GroupStatus(control with { Group = served.Group }, false); }
                 catch (Exception e) when (e is Win32Exception or IOException or InvalidOperationException) { }
+                return (served, output);
+            })));
+            lastOtherGroupsReadUtc = DateTime.UtcNow;
+            var lines = new List<string>(results.Length);
+            foreach (var (served, output) in results) {
                 var cards = HostBoard.Regions(output, null);
                 lines.Add(served.Name + ": " + (cards.Count == 0 ? "no status" : string.Join(", ", HostBoard.Summary(cards).Select(count => count.Text))) + ".");
                 if (!served.Group.Beside) FollowMaintenance(output);
@@ -2134,13 +2146,48 @@ internal sealed partial class LauncherWindow : Form {
         using var dialog = new Form { Text = label, FormBorderStyle = FormBorderStyle.FixedDialog, MinimizeBox = false, MaximizeBox = false,
             StartPosition = FormStartPosition.CenterParent, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(12) };
         var layout = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, AutoSize = true, WrapContents = false };
-        layout.Controls.Add(new Label { Text = (DeployQuestion + " " + WarningNote()).Trim(), MaximumSize = new Size(460, 0), AutoSize = true, Margin = new Padding(0, 0, 0, 8) });
-        var list = new CheckedListBox { CheckOnClick = true, Width = 460, Height = Math.Min(16, regions.Count) * 20 + 8, IntegralHeight = false };
+        layout.Controls.Add(new Label { Text = (DeployQuestion + " " + WarningNote()).Trim(), MaximumSize = new Size(460, 0), AutoSize = true, Margin = new Padding(0, 0, 0, 6) });
+        try {
+            var shared = HostSettings.SharedBuild(group);
+            if (shared.Offered) {
+                layout.Controls.Add(new Label {
+                    Text = shared.On
+                        ? "Shared build is on: one compile covers all lands."
+                        : "Tip: enable 'Compile one build for all lands' in Operations > Automatic updates to compile once instead of once per land.",
+                    MaximumSize = new Size(460, 0), AutoSize = true, ForeColor = StatusPaint.Muted, Margin = new Padding(0, 0, 0, 6)
+                });
+            }
+        } catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { }
+        var cardById = (hostBoard?.Cards ?? []).ToDictionary(card => card.Id, StringComparer.OrdinalIgnoreCase);
+        bool IsOutOfDate(string id) =>
+            (cardById.TryGetValue(id, out var card) && card.Build is RegionBuild.Behind or RegionBuild.Built or RegionBuild.Failed or RegionBuild.Building)
+            || (regionsBehind != null && regionsBehind.TryGetValue(id, out var count) && count > 0);
         // A region in the middle of its own action is left unticked: the others need not wait for it.
         bool Busy(string id) => busyRegions.Contains(id) || actingRegions.Contains(id);
-        foreach (var region in regions)
-            list.Items.Add(region.Name + (region.Mainland && !Alone(regions) ? " (mainland)" : "") + (Busy(region.Id) ? " (busy now)" : ""),
-                only == null ? !Busy(region.Id) : only.Contains(region.Id));
+        var list = new CheckedListBox { CheckOnClick = true, Width = 460, Height = Math.Min(16, regions.Count) * 20 + 8, IntegralHeight = false };
+        var quickRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 0, 0, 4) };
+        void SetChecks(Func<LocalHosting.GroupRegion, bool> predicate) {
+            for (var i = 0; i < regions.Count; i++) list.SetItemChecked(i, predicate(regions[i]));
+        }
+        var selectAll = new Button { Text = "All idle", AutoSize = true, Margin = new Padding(0, 0, 6, 0) };
+        selectAll.Click += (_, _) => SetChecks(r => !Busy(r.Id));
+        var selectOutdated = new Button { Text = "Out of date only", AutoSize = true, Margin = new Padding(0, 0, 6, 0), Enabled = regions.Any(r => !Busy(r.Id) && IsOutOfDate(r.Id)) };
+        selectOutdated.Click += (_, _) => SetChecks(r => !Busy(r.Id) && IsOutOfDate(r.Id));
+        var selectNone = new Button { Text = "None", AutoSize = true, Margin = Padding.Empty };
+        selectNone.Click += (_, _) => SetChecks(_ => false);
+        if (regions.Count > 1) {
+            quickRow.Controls.AddRange([selectAll, selectOutdated, selectNone]);
+            layout.Controls.Add(quickRow);
+        }
+        foreach (var region in regions) {
+            var tags = new List<string>();
+            if (region.Mainland && !Alone(regions)) tags.Add("mainland");
+            if (cardById.TryGetValue(region.Id, out var card) && card.Build != RegionBuild.Unknown) tags.Add(card.BuildText.ToLowerInvariant());
+            else if (regionsBehind != null && regionsBehind.TryGetValue(region.Id, out var behindCount)) tags.Add(behindCount == 0 ? "up to date" : $"{behindCount} behind");
+            if (Busy(region.Id)) tags.Add("busy now");
+            var suffix = tags.Count > 0 ? " (" + string.Join(", ", tags) + ")" : "";
+            list.Items.Add(region.Name + suffix, only == null ? !Busy(region.Id) : only.Contains(region.Id));
+        }
         layout.Controls.Add(list);
         // Val (2026-12-04): update now, even with players online, without waiting out the countdown.
         var skipWarning = new CheckBox { Text = "Skip the players' countdown: save and hand over at once, even with players online",
@@ -2216,7 +2263,7 @@ internal sealed partial class LauncherWindow : Form {
         } finally {
             groupScriptRunning = false;
             await RefreshHostState();
-            await CheckAllUpdates();
+            await RequestServerUpdateCheck(force: true);
         }
     }
 
@@ -2228,7 +2275,8 @@ internal sealed partial class LauncherWindow : Form {
         var output = new System.Text.StringBuilder();
         using var cancel = new CancellationTokenSource();
         groupScriptCancel = cancel;
-        ShowGroupScriptCancel();
+        string? deployPhase = script == "deploy" ? "Starting deploy..." : "Restarting host service...";
+        ShowGroupScriptCancel(deployPhase);
         try {
             var exit = await Task.Run(() => LocalHosting.RunStreamed(LocalHosting.GroupScriptStep(control, script, resume, regions, skipWarning), text => {
                 lock (output) output.AppendLine(text);
@@ -2239,6 +2287,11 @@ internal sealed partial class LauncherWindow : Form {
                         if (building != groupDeployBuilding) {
                             groupDeployBuilding = building;
                             ApplyHostGates();
+                        }
+                        var nextPhase = HostBoard.DeployPhase(deployPhase, text);
+                        if (nextPhase != deployPhase) {
+                            deployPhase = nextPhase;
+                            if (hostScriptStatus != null) hostScriptStatus.Text = deployPhase ?? "";
                         }
                     }
                 }); } catch (InvalidOperationException) { } // the window closed
@@ -2268,11 +2321,17 @@ internal sealed partial class LauncherWindow : Form {
         }
     }
 
-    // The Cancel button shows only while deploy.bat or restart-host.bat runs.
-    private void ShowGroupScriptCancel() {
-        if (hostScriptCancel == null) return;
-        hostScriptCancel.Visible = groupScriptCancel != null;
-        hostScriptCancel.Enabled = groupScriptCancel != null;
+    // The Cancel button and live progress phase show only while deploy.bat or restart-host.bat runs.
+    private void ShowGroupScriptCancel(string? status = null) {
+        var active = groupScriptCancel != null;
+        if (hostScriptCancel != null) {
+            hostScriptCancel.Visible = active;
+            hostScriptCancel.Enabled = active;
+        }
+        if (hostScriptStatus != null) {
+            hostScriptStatus.Text = active ? (status ?? "") : "";
+            hostScriptStatus.Visible = active && hostScriptStatus.Text.Length > 0;
+        }
     }
 
     private void CancelGroupScript() {
@@ -2325,9 +2384,9 @@ internal sealed partial class LauncherWindow : Form {
         hostControlBusy = anyBusy;
         // The faster poll follows whatever is still working.
         if (hostPoll != null) hostPoll.Enabled = anyBusy;
-        // An action that just finished may have changed a build: refresh the board's build column.
-        // So may one region finishing while others still work.
-        if (settled || (!locked && busyRegions.Count < lastBusyRegions)) _ = CheckAllUpdates();
+        // An action that just finished may have changed a build: refresh the board's build column
+        // without triggering unrelated bot or launcher checks.
+        if (settled || (!locked && busyRegions.Count < lastBusyRegions)) _ = RequestServerUpdateCheck(force: settled);
         lastBusyRegions = busyRegions.Count;
     }
 

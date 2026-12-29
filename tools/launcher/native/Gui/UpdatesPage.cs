@@ -14,24 +14,25 @@ namespace Civ13.Launcher.Gui;
 // Checks run at startup, when the tab opens, and every 30 minutes while the launcher is open.
 internal sealed partial class LauncherWindow {
     private static readonly TimeSpan UpdateCheckEvery = TimeSpan.FromMinutes(30);
+    private static readonly TimeSpan ServerCheckCooldown = TimeSpan.FromSeconds(15);
     private TabPage? updatesPage;
     private StatusLine? serverUpdate, botUpdate, launcherUpdate;
     private Button? serverUpdateButton, botUpdateButton, launcherUpdateButton;
+    private Button? checkAllButton, launcherCheckButton, serverCheckButton, botCheckButton;
     private Label? regionsRowName;
     private string? launcherLatest; // the stable channel's version when it is newer than this launcher
-    private readonly List<Button> checkButtons = [];
     private UpdateCheck? serverCheck, botCheck;
     private DateTime lastUpdateCheckUtc = DateTime.MinValue;
-    private bool checkingUpdates;
+    private DateTime lastServerCheckUtc = DateTime.MinValue;
+    private bool checkingUpdates, checkingLauncher, checkingServer, checkingBot, serverCheckPending;
     private System.Windows.Forms.Timer? updateTimer;
 
     private TabPage BuildUpdatesPage(HostProfile profile) {
         var page = updatesPage = new TabPage("Updates") { Padding = new Padding(16, 12, 16, 12), BackColor = UiChrome.LightCanvas };
         var rootStack = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, Margin = Padding.Empty, BackColor = Color.Transparent };
         rootStack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        var checkAll = new Button { Text = "Check all", AutoSize = true, Margin = new Padding(0, 2, 0, 2) };
+        var checkAll = checkAllButton = new Button { Text = "Check all", AutoSize = true, Margin = new Padding(0, 2, 0, 2) };
         checkAll.Click += async (_, _) => await CheckAllUpdates();
-        checkButtons.Add(checkAll);
         rootStack.Controls.Add(UiChrome.PageHeader(this, "Updates", "Check and apply updates for the launcher, server regions, and Civilizationbot.", checkAll));
 
         var card = new CardPanel { Dock = DockStyle.Top, AutoSize = true, Margin = new Padding(0, 0, 0, 10), Padding = new Padding(14, 10, 14, 10) };
@@ -41,31 +42,30 @@ internal sealed partial class LauncherWindow {
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         Label? rowName = null;
-        (StatusLine, Button) Row(string name, Func<Task> update) {
+        (StatusLine, Button, Button) Row(string name, Func<Task> checkRow, Func<Task> update) {
             layout.Controls.Add(rowName = new Label { Text = name, AutoSize = true, Font = new Font(Font, FontStyle.Bold), Margin = new Padding(0, 9, 12, 3), BackColor = Color.Transparent });
             var state = new StatusLine { Margin = new Padding(0, 6, 12, 3) };
             state.Set(Tone.Idle, Glyph.Dash, "Not checked", "");
             layout.Controls.Add(state);
             var check = new Button { Text = "Check now", AutoSize = true, Margin = new Padding(0, 4, 8, 4) };
-            check.Click += async (_, _) => await CheckAllUpdates();
-            checkButtons.Add(check);
+            check.Click += async (_, _) => await checkRow();
             layout.Controls.Add(check);
             var button = new Button { Text = "Update", AutoSize = true, Enabled = false, Margin = new Padding(0, 4, 0, 4) };
             button.Click += async (_, _) => await update();
             layout.Controls.Add(button);
-            return (state, button);
+            return (state, check, button);
         }
-        (launcherUpdate, launcherUpdateButton) = Row("Launcher", InstallLauncherUpdate);
+        (launcherUpdate, launcherCheckButton, launcherUpdateButton) = Row("Launcher", CheckLauncherUpdate, InstallLauncherUpdate);
         launcherUpdateButton!.Text = "Install and restart";
         if (profile.Control?.Group != null) {
             // One check and one deploy cover every region, so the row is named for them, not for host.json's one server.
-            (serverUpdate, serverUpdateButton) = Row("Regions", ServerDeploy);
+            (serverUpdate, serverCheckButton, serverUpdateButton) = Row("Regions", () => RequestServerUpdateCheck(force: true), ServerDeploy);
             serverUpdateButton!.Text = "Save, update and restart";
             UiChrome.MakePrimary(serverUpdateButton);
             regionsRowName = rowName;
             ShowUpdatesGroup();
-        } else if (profile.Control != null) (serverUpdate, serverUpdateButton) = Row("Server", () => HostAction("update", "Update"));
-        if (profile.Bot != null) (botUpdate, botUpdateButton) = Row("Civilizationbot", UpdateBot);
+        } else if (profile.Control != null) (serverUpdate, serverCheckButton, serverUpdateButton) = Row("Server", () => RequestServerUpdateCheck(force: true), () => HostAction("update", "Update"));
+        if (profile.Bot != null) (botUpdate, botCheckButton, botUpdateButton) = Row("Civilizationbot", CheckBotUpdate, UpdateBot);
         card.Controls.Add(layout);
         rootStack.Controls.Add(card);
 
@@ -86,6 +86,13 @@ internal sealed partial class LauncherWindow {
         return page;
     }
 
+    private void SyncCheckButtons() {
+        if (checkAllButton != null) checkAllButton.Enabled = !checkingUpdates && !checkingLauncher && !checkingServer && !checkingBot;
+        if (launcherCheckButton != null) launcherCheckButton.Enabled = !checkingLauncher;
+        if (serverCheckButton != null) serverCheckButton.Enabled = !checkingServer;
+        if (botCheckButton != null) botCheckButton.Enabled = !checkingBot;
+    }
+
     // The regions row is for the group the Host server tab shows, so with several it carries that group's name.
     private void ShowUpdatesGroup() {
         if (regionsRowName != null) regionsRowName.Text = servedGroups.Count > 1
@@ -95,58 +102,90 @@ internal sealed partial class LauncherWindow {
     private async Task CheckAllUpdates() {
         if (checkingUpdates || host == null) return;
         checkingUpdates = true;
-        foreach (var button in checkButtons) button.Enabled = false;
+        SyncCheckButtons();
         try {
             lastUpdateCheckUtc = DateTime.UtcNow;
             await Task.WhenAll(CheckServerUpdate(), CheckBotUpdate(), CheckLauncherUpdate());
         } finally {
             checkingUpdates = false;
-            foreach (var button in checkButtons) button.Enabled = true;
+            SyncCheckButtons();
         }
+    }
+
+    // Coalesces automatic server update checks as regions finish one by one so a 12-region rollout does not
+    // fire 12 back-to-back git fetches, while still guaranteeing a fresh check once the group settles.
+    private async Task RequestServerUpdateCheck(bool force = false) {
+        if (host?.Control == null) return;
+        if (!force && (checkingServer || DateTime.UtcNow - lastServerCheckUtc < ServerCheckCooldown)) {
+            serverCheckPending = true;
+            return;
+        }
+        await CheckServerUpdate();
     }
 
     private async Task CheckServerUpdate() {
         if (host is not { Control: { } control } profile || serverUpdate == null) return;
         if (control.Group != null && groupScriptRunning) return; // a deploy is running; its row says so
-        serverUpdate.Set(Tone.Idle, Glyph.Arc, "Checking", "");
-        // A group answers for every region, so a region behind the mainland counts too.
-        var answer = "";
-        var check = await Check("server", () => {
-            var result = LocalHosting.RunCaptured(control.Group != null
-                ? LocalHosting.GroupStep(control, "check-update") : LocalHosting.ControlStep(control, "check-update"));
-            answer = result.Output;
-            return result;
-        });
-        if (!ReferenceEquals(profile, host)) { await CheckServerUpdate(); return; } // another group is shown by now
-        serverCheck = check;
-        // The Host tab's board shows the same answer per region.
-        if (control.Group != null && serverCheck.Ok) regionsBehind = HostBoard.RegionsBehind(answer);
-        ShowBoard();
-        if (control.Group != null && groupScriptRunning) return; // a deploy started meanwhile; its row says so
-        ShowCheck(serverCheck, serverUpdate, serverUpdateButton, control.Group != null);
+        if (checkingServer) { serverCheckPending = true; return; }
+        checkingServer = true;
+        serverCheckPending = false;
+        SyncCheckButtons();
+        try {
+            serverUpdate.Set(Tone.Idle, Glyph.Arc, "Checking", "");
+            // A group answers for every region, so a region behind the mainland counts too.
+            var answer = "";
+            var check = await Check("server", () => {
+                var result = LocalHosting.RunCaptured(control.Group != null
+                    ? LocalHosting.GroupStep(control, "check-update") : LocalHosting.ControlStep(control, "check-update"));
+                answer = result.Output;
+                return result;
+            });
+            lastServerCheckUtc = DateTime.UtcNow;
+            if (!ReferenceEquals(profile, host)) { serverCheckPending = true; return; } // another group is shown by now
+            serverCheck = check;
+            // The Host tab's board shows the same answer per region.
+            if (control.Group != null && serverCheck.Ok) regionsBehind = HostBoard.RegionsBehind(answer);
+            ShowBoard();
+            if (control.Group != null && groupScriptRunning) return; // a deploy started meanwhile; its row says so
+            ShowCheck(serverCheck, serverUpdate, serverUpdateButton, control.Group != null);
+        } finally {
+            checkingServer = false;
+            SyncCheckButtons();
+        }
+        if (serverCheckPending && host?.Control != null && !(host.Control.Group != null && groupScriptRunning)) {
+            serverCheckPending = false;
+            await CheckServerUpdate();
+        }
     }
 
     private Task ServerDeploy() => ChooseAndDeploy("Save, update and restart");
 
     // The launcher itself: installed version against the stable channel (the same manifest the startup check reads).
     private async Task CheckLauncherUpdate() {
-        if (launcherUpdate == null) return;
-        launcherUpdate.Set(Tone.Idle, Glyph.Arc, "Checking", "");
-        var installed = version.ToString(3);
+        if (launcherUpdate == null || checkingLauncher) return;
+        checkingLauncher = true;
+        SyncCheckButtons();
         try {
-            var manifest = await Updater.ReadLauncherChannel(transport);
-            var latest = Version.Parse(manifest.Version);
-            launcherLatest = latest > version ? latest.ToString(3) : null;
-            if (launcherLatest != null)
-                launcherUpdate.Set(Tone.Busy, Glyph.Down, "Update available", $"Installed {installed}; latest {launcherLatest}. Checked {DateTime.Now:t}.");
-            else
-                launcherUpdate.Set(Tone.Good, Glyph.Check, "Up to date", $"Installed {installed}; latest published {latest.ToString(3)}. Checked {DateTime.Now:t}.");
-        } catch (Exception e) when (e is HttpRequestException or IOException or InvalidDataException or OperationCanceledException or TimeoutException or JsonException or FormatException or ArgumentException) {
-            launcherLatest = null;
-            launcherUpdate.Set(Tone.Bad, Glyph.Alert, "Check failed", $"Installed {installed}. {Updater.DescribeFailure(e)}");
+            launcherUpdate.Set(Tone.Idle, Glyph.Arc, "Checking", "");
+            var installed = version.ToString(3);
+            try {
+                var manifest = await Updater.ReadLauncherChannel(transport);
+                var latest = Version.Parse(manifest.Version);
+                launcherLatest = latest > version ? latest.ToString(3) : null;
+                if (launcherLatest != null)
+                    launcherUpdate.Set(Tone.Busy, Glyph.Down, "Update available", $"Installed {installed}; latest {launcherLatest}. Checked {DateTime.Now:t}.");
+                else
+                    launcherUpdate.Set(Tone.Good, Glyph.Check, "Up to date", $"Installed {installed}; latest published {latest.ToString(3)}. Checked {DateTime.Now:t}.");
+            } catch (Exception e) when (e is HttpRequestException or IOException or InvalidDataException or OperationCanceledException or TimeoutException or JsonException or FormatException or ArgumentException) {
+                launcherLatest = null;
+                launcherUpdate.Set(Tone.Bad, Glyph.Alert, "Check failed", $"Installed {installed}. {Updater.DescribeFailure(e)}");
+            }
+            if (launcherUpdateButton != null) launcherUpdateButton.Enabled = launcherLatest != null;
+            CountUpdates();
+        } finally {
+            checkingLauncher = false;
+            SyncCheckButtons();
         }
-        if (launcherUpdateButton != null) launcherUpdateButton.Enabled = launcherLatest != null;
-        CountUpdates();
     }
 
     private async Task InstallLauncherUpdate() {
@@ -193,10 +232,17 @@ internal sealed partial class LauncherWindow {
     }
 
     private async Task CheckBotUpdate() {
-        if (host?.Bot is not { } bot || botUpdate == null) return;
-        botUpdate.Set(Tone.Idle, Glyph.Arc, "Checking", "");
-        botCheck = await Check("bot", () => LocalHosting.RunCaptured(LocalBot.Control(bot, "check-update")));
-        ShowCheck(botCheck, botUpdate, botUpdateButton);
+        if (host?.Bot is not { } bot || botUpdate == null || checkingBot) return;
+        checkingBot = true;
+        SyncCheckButtons();
+        try {
+            botUpdate.Set(Tone.Idle, Glyph.Arc, "Checking", "");
+            botCheck = await Check("bot", () => LocalHosting.RunCaptured(LocalBot.Control(bot, "check-update")));
+            ShowCheck(botCheck, botUpdate, botUpdateButton);
+        } finally {
+            checkingBot = false;
+            SyncCheckButtons();
+        }
     }
 
     private static async Task<UpdateCheck> Check(string component, Func<(int Exit, string Output)> run) {
