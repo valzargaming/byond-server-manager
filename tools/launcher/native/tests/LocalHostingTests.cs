@@ -653,12 +653,29 @@ static class LocalHostingTests {
         Require(HostSettings.ShutdownWarningSeconds(host.Control!.Group!) == 300 && HostSettings.Locations(host.Control!.Group!).Count == 2,
             "players' warning saved, other settings kept");
         Reject(() => HostSettings.SetShutdownWarningSeconds(host.Control!.Group!, 3601), "a warning over an hour");
-        // Update when empty: on unless the group config says false; turning it on makes the group follow origin/master.
+        // Automatic updates: on unless the group config says false; turning it on makes the group follow origin/master.
         Require(HostSettings.UpdateWhenEmpty(host.Control!.Group!) && !HostSettings.FollowsRemote(host.Control!.Group!), "update when empty on by default");
         Require(!HostSettings.SetUpdateWhenEmpty(host.Control!.Group!, false) && !HostSettings.UpdateWhenEmpty(host.Control!.Group!), "update when empty off");
         Require(HostSettings.SetUpdateWhenEmpty(host.Control!.Group!, true) && HostSettings.UpdateWhenEmpty(host.Control!.Group!)
             && HostSettings.FollowsRemote(host.Control!.Group!) && !HostSettings.SetUpdateWhenEmpty(host.Control!.Group!, true), "update when empty follows origin/master once");
         Require(HostSettings.ShutdownWarningSeconds(host.Control!.Group!) == 300 && HostSettings.Locations(host.Control!.Group!).Count == 2, "update when empty kept other settings");
+        // With players online: every two hours, or never when the group says 0 or warns nobody.
+        Require(HostSettings.OccupiedUpdateMinutes(host.Control!.Group!) == HostSettings.DefaultOccupiedUpdateMinutes, "updates with players online by default");
+        HostSettings.SetShutdownWarningSeconds(host.Control!.Group!, 0);
+        Require(HostSettings.OccupiedUpdateMinutes(host.Control!.Group!) == 0, "no warning, no update with players online");
+        HostSettings.SetShutdownWarningSeconds(host.Control!.Group!, 300);
+        // One build for all lands: only offered where the lands compile in one place, off unless the group says true.
+        Require(HostSettings.SharedBuild(host.Control!.Group!) is { Offered: false, On: false }, "shared build not offered");
+        Reject(() => HostSettings.SetSharedBuild(host.Control!.Group!, true), "a shared build without one place to compile");
+        var ungrouped = File.ReadAllText(groupConfig);
+        File.WriteAllText(groupConfig, ungrouped.TrimEnd().TrimEnd('}').TrimEnd() + ", \"compile_source_region\": \"gaia\" }");
+        Require(HostSettings.SharedBuild(host.Control!.Group!) is { Offered: true, On: false }, "shared build off by default");
+        HostSettings.SetSharedBuild(host.Control!.Group!, true);
+        Require(HostSettings.SharedBuild(host.Control!.Group!).On && HostSettings.ShutdownWarningSeconds(host.Control!.Group!) == 300
+            && HostSettings.UpdateWhenEmpty(host.Control!.Group!), "shared build on, other settings kept");
+        HostSettings.SetSharedBuild(host.Control!.Group!, false);
+        Require(!HostSettings.SharedBuild(host.Control!.Group!).On, "shared build off again");
+        File.WriteAllText(groupConfig, ungrouped);
         // Daily maintenance: off for a group that is not the live one, on at 03:00 for the live group that follows a remote.
         Require(HostSettings.DailyMaintenance(host.Control!.Group!) is { Enabled: false, Time: "03:00", WarningMinutes: 10, Persistent: true }, "maintenance off for a test group");
         HostSettings.SetDailyMaintenance(host.Control!.Group!, true, "04:30", 15);
