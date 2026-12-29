@@ -49,8 +49,22 @@ static void commands() {
             parse_command("volume 85")->kind == Kind::volume,
         "volume 0 to 200");
   check(parse_command("leave")->kind == Kind::leave && parse_command("retry")->kind == Kind::retry, "leave and retry");
+  check(parse_command("anon_preset 0")->kind == Kind::anon_preset && parse_command("anon_preset 0")->value == 0, "anon_preset 0");
+  check(parse_command("anon_preset 11")->value == 11, "anon_preset 11 (Civ13 Nomad)");
+  check(parse_command("anon_scope proximity")->kind == Kind::anon_scope &&
+            parse_command("anon_scope proximity")->value == static_cast<int>(AnonScope::proximity),
+        "anon_scope proximity");
+  check(parse_command("anon_scope all")->value == static_cast<int>(AnonScope::all), "anon_scope all");
+  check(parse_command("anon_scope off")->value == static_cast<int>(AnonScope::off), "anon_scope off");
+  check(parse_command("anon_engine auto")->kind == Kind::anon_engine &&
+            parse_command("anon_engine neural")->value == static_cast<int>(AnonEngine::neural) &&
+            parse_command("anon_engine dsp")->value == static_cast<int>(AnonEngine::dsp),
+        "anon_engine auto/neural/dsp");
+  check(parse_command("anon_seed 4242")->kind == Kind::anon_seed && parse_command("anon_seed 4242")->u32 == 4242u, "anon_seed");
+  check(parse_command("anon_preview 1")->kind == Kind::anon_preview && parse_command("anon_preview 1")->value == 1, "anon_preview");
   for (const char *bad : {"mute", "mute 2", "mute yes", "deafen ", "volume 201", "volume -1", "volume 050", "volume",
-                          "volume 1000", "leave now", "send 1 aGk=", "", "MUTE 1"})
+                          "volume 1000", "leave now", "send 1 aGk=", "", "MUTE 1", "anon_preset 12", "anon_preset -1",
+                          "anon_scope team", "anon_engine gpu", "anon_seed abc", "anon_preview 2"})
     check(!parse_command(bad), bad);
 }
 
@@ -59,6 +73,10 @@ static void lines() {
   check(state_event(State::connected) == "C13V 2 voice connected", "connected");
   check(state_event(State::left) == "C13V 2 voice left", "left");
   check(settings_event(true, false, 150) == "C13V 2 settings 1 0 150", "settings");
+  check(anon_status_event("dsp", 1, AnonScope::proximity, false, 106, false) == "C13V 2 anon dsp 1 proximity 0 106 0",
+        "anon status dsp");
+  check(anon_status_event("neural", 8, AnonScope::all, true, 1791, true) == "C13V 2 anon neural 8 all 1 1791 1",
+        "anon status neural");
   check(speaking_event(0, false, true, "Val") == "C13V 2 speaking 0 r 1 VmFs", "you, region, talking");
   check(speaking_event(3, true, false, "") == "C13V 2 speaking 3 t 0 UGxheWVy", "a nameless speaker shows as Player");
   check(speaking_event(1, false, true, "a\nb") == "C13V 2 speaking 1 r 1 " + chat::base64_encode("a b"), "names lose control characters");

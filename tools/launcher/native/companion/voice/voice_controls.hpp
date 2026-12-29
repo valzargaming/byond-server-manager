@@ -13,11 +13,19 @@
 //                                     id: 0 is you, 1 and up are other players
 //                                     for this run only (never a Discord ID);
 //                                     r region voice, t team radio
+//     C13V 2 transport <mode>         discord | rigmesh | hybrid
+//     C13V 2 anon <engine> <preset> <scope> <preview> <latency_tenths_ms> <gpu_ready>
+//                                     active engine: off | dsp | neural
 //     C13V 2 error <code> <text>      token_unreachable | token_refused | signin | discord
 //   launcher -> voice app (stdin, beside "send"):
 //     mute 0|1                        my microphone in every call
 //     deafen 0|1                      all incoming audio (and my microphone)
 //     volume <0-200>                  overall incoming volume, percent
+//     anon_preset <0-11>              0 off, 1-6 Raider/Comms, 7 seeded, 8-11 Civ13 roles
+//     anon_scope <off|proximity|all>  ARC Raiders-style channel scope
+//     anon_engine <auto|neural|dsp>   preferred anonymizer engine
+//     anon_seed <uint32>              deterministic seed for preset 7
+//     anon_preview <0|1>              local headphone loopback monitor
 //     leave                           leave both calls and exit; the game keeps running
 //     retry                           ask the voice service for a token now
 // Text fields are base64 of UTF-8 as in team_chat.hpp. Speaking lines are
@@ -55,40 +63,129 @@ enum class AppExit : int {
   sdk_missing = 8, // discord_partner_sdk.dll missing or incomplete beside the app
 };
 
-enum class Kind { mute, deafen, volume, leave, retry };
+enum class Kind {
+  mute,
+  deafen,
+  volume,
+  leave,
+  retry,
+  anon_preset,
+  anon_scope,
+  anon_engine,
+  anon_seed,
+  anon_preview,
+};
+
+enum class AnonEngine : int { auto_mode = 0, neural = 1, dsp = 2 };
+enum class AnonScope : int { off = 0, proximity = 1, all = 2 };
+constexpr int max_anon_preset = 11;
+
+inline const char *anon_engine_word(AnonEngine e) {
+  switch (e) {
+  case AnonEngine::auto_mode: return "auto";
+  case AnonEngine::neural: return "neural";
+  case AnonEngine::dsp: return "dsp";
+  }
+  return "auto";
+}
+
+inline const char *anon_scope_word(AnonScope s) {
+  switch (s) {
+  case AnonScope::off: return "off";
+  case AnonScope::proximity: return "proximity";
+  case AnonScope::all: return "all";
+  }
+  return "off";
+}
+
+struct AnonConfig {
+  AnonEngine engine = AnonEngine::auto_mode;
+  AnonScope scope = AnonScope::off;
+  int preset = 0; // 0 = off, 1..11 = persona / seeded
+  uint32_t seed = 4242;
+  bool preview = false;
+};
+
+// ARC Raiders-style scope gating for Rigmesh channels ('p' proximity, 'r' radio, 't' team).
+constexpr bool should_anonymize_rigmesh(AnonScope scope, int preset, char channel) {
+  if (scope == AnonScope::off || preset <= 0 || preset > max_anon_preset) return false;
+  if (scope == AnonScope::all) return true;
+  return channel == 'p';
+}
+
+// ARC Raiders-style scope gating for Discord Social SDK calls (region vs team call).
+constexpr bool should_anonymize_discord(AnonScope scope, int preset, bool is_region_call) {
+  if (scope == AnonScope::off || preset <= 0 || preset > max_anon_preset) return false;
+  if (scope == AnonScope::all) return true;
+  return is_region_call;
+}
+
 struct Command {
   Kind kind = Kind::leave;
   int value = 0;
+  uint32_t u32 = 0;
 };
 
 // One stdin line. "send" and anything unknown give null.
 inline std::optional<Command> parse_command(std::string_view line) {
   while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.remove_suffix(1);
-  if (line == "leave") return Command{Kind::leave, 0};
-  if (line == "retry") return Command{Kind::retry, 0};
+  if (line == "leave") return Command{Kind::leave, 0, 0};
+  if (line == "retry") return Command{Kind::retry, 0, 0};
   const auto flag = [](std::string_view v) -> std::optional<int> {
     if (v == "0") return 0;
     if (v == "1") return 1;
     return std::nullopt;
   };
+  const auto uint_range = [](std::string_view digits, uint64_t limit) -> std::optional<uint32_t> {
+    if (digits.empty() || digits.size() > 10 || (digits.size() > 1 && digits[0] == '0')) return std::nullopt;
+    uint64_t value = 0;
+    for (char c : digits) {
+      if (c < '0' || c > '9') return std::nullopt;
+      value = value * 10 + static_cast<uint64_t>(c - '0');
+      if (value > limit) return std::nullopt;
+    }
+    return static_cast<uint32_t>(value);
+  };
   if (line.substr(0, 5) == "mute ") {
-    if (auto v = flag(line.substr(5))) return Command{Kind::mute, *v};
+    if (auto v = flag(line.substr(5))) return Command{Kind::mute, *v, 0};
     return std::nullopt;
   }
   if (line.substr(0, 7) == "deafen ") {
-    if (auto v = flag(line.substr(7))) return Command{Kind::deafen, *v};
+    if (auto v = flag(line.substr(7))) return Command{Kind::deafen, *v, 0};
     return std::nullopt;
   }
   if (line.substr(0, 7) == "volume ") {
-    const auto digits = line.substr(7);
-    if (digits.empty() || digits.size() > 3 || (digits.size() > 1 && digits[0] == '0')) return std::nullopt;
-    int value = 0;
-    for (char c : digits) {
-      if (c < '0' || c > '9') return std::nullopt;
-      value = value * 10 + (c - '0');
-    }
-    if (value > max_volume) return std::nullopt;
-    return Command{Kind::volume, value};
+    if (auto v = uint_range(line.substr(7), static_cast<uint64_t>(max_volume)))
+      return Command{Kind::volume, static_cast<int>(*v), 0};
+    return std::nullopt;
+  }
+  if (line.substr(0, 12) == "anon_preset ") {
+    if (auto v = uint_range(line.substr(12), static_cast<uint64_t>(max_anon_preset)))
+      return Command{Kind::anon_preset, static_cast<int>(*v), 0};
+    return std::nullopt;
+  }
+  if (line.substr(0, 11) == "anon_scope ") {
+    const auto v = line.substr(11);
+    if (v == "off") return Command{Kind::anon_scope, static_cast<int>(AnonScope::off), 0};
+    if (v == "proximity") return Command{Kind::anon_scope, static_cast<int>(AnonScope::proximity), 0};
+    if (v == "all") return Command{Kind::anon_scope, static_cast<int>(AnonScope::all), 0};
+    return std::nullopt;
+  }
+  if (line.substr(0, 12) == "anon_engine ") {
+    const auto v = line.substr(12);
+    if (v == "auto") return Command{Kind::anon_engine, static_cast<int>(AnonEngine::auto_mode), 0};
+    if (v == "neural") return Command{Kind::anon_engine, static_cast<int>(AnonEngine::neural), 0};
+    if (v == "dsp") return Command{Kind::anon_engine, static_cast<int>(AnonEngine::dsp), 0};
+    return std::nullopt;
+  }
+  if (line.substr(0, 10) == "anon_seed ") {
+    if (auto v = uint_range(line.substr(10), 0xFFFFFFFFULL))
+      return Command{Kind::anon_seed, 0, *v};
+    return std::nullopt;
+  }
+  if (line.substr(0, 13) == "anon_preview ") {
+    if (auto v = flag(line.substr(13))) return Command{Kind::anon_preview, *v, 0};
+    return std::nullopt;
   }
   return std::nullopt;
 }
@@ -108,6 +205,15 @@ inline std::string state_event(State s) { return prefix() + "voice " + state_wor
 
 inline std::string transport_event(std::string_view mode) {
   return prefix() + "transport " + std::string(mode);
+}
+
+inline std::string anon_status_event(std::string_view active_engine, int preset, AnonScope scope,
+                                     bool preview, int latency_tenths_ms, bool gpu_ready) {
+  const int p = std::clamp(preset, 0, max_anon_preset);
+  const int lat = std::clamp(latency_tenths_ms, 0, 99999);
+  return prefix() + "anon " + std::string(active_engine) + " " + std::to_string(p) + " " +
+         anon_scope_word(scope) + " " + (preview ? "1" : "0") + " " + std::to_string(lat) + " " +
+         (gpu_ready ? "1" : "0");
 }
 
 inline std::string settings_event(bool muted, bool deafened, int volume) {

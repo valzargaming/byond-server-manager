@@ -38,7 +38,7 @@ $dev = Join-Path $installation 'Common7/Tools/VsDevCmd.bat'
 foreach ($value in @($root, $out, $dev)) {
     if ($value -match '["%\r\n]') { throw 'Unsupported command path character.' }
 }
-$flags = '/nologo /std:c++20 /EHsc /W4 /WX /MT /external:W0'
+$flags = '/nologo /std:c++20 /EHsc /W4 /WX /O2 /MT /external:W0'
 $commands = @(
     '@echo off',
     "call `"$dev`" -no_logo -arch=x64 -host_arch=x64 >nul",

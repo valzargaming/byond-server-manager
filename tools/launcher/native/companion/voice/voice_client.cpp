@@ -35,6 +35,7 @@
 
 #include "voice_sdk.hpp"
 
+#include "neural_vc_client.hpp"
 #include "region_voice.hpp"
 #include "rigmesh_voice.hpp"
 #include "team_chat.hpp"
@@ -687,6 +688,7 @@ struct Voice {
   controls::Settings settings;
   controls::Speakers speakers;
   std::map<uint64_t, std::string> names; // Discord ID -> display name, this run only
+  HybridVoiceProcessor *anonymizer = nullptr;
 
   void connect(const Token &token) {
     server = token.server;
@@ -733,7 +735,11 @@ struct Voice {
   }
 
   void start_call(uint64_t lobby, LobbyKind kind, const std::string &team) {
-    auto started = client->StartCall(lobby);
+    const bool is_region = (kind == LobbyKind::region);
+    auto started = client->StartCallWithAudioCallbacks(
+        lobby, [this, is_region](int16_t *data, uint64_t samples, int32_t sample_rate, uint64_t channels) {
+          if (anonymizer) anonymizer->process_discord_inplace(data, samples, sample_rate, channels, is_region);
+        });
     if (!started) started = client->GetCall(lobby);
     if (!started) return;
     sdk::Call call = std::move(*started);
@@ -956,6 +962,20 @@ int main(int argc, char **argv) {
   }
 
   WasapiAudio wasapi;
+  HybridVoiceProcessor anonymizer;
+  controls::AnonConfig anon_cfg;
+  voice.anonymizer = &anonymizer;
+  std::string last_anon_event;
+  auto emit_anon_status = [&]() {
+    if (!controlled) return;
+    const std::string ev = anonymizer.status_event();
+    if (ev != last_anon_event) {
+      last_anon_event = ev;
+      voice.emit(ev);
+    }
+  };
+  emit_anon_status();
+
   RigmeshTransport rigmesh_tx;
   rigmesh_tx.set_codec(args->use_adpcm);
   std::unique_ptr<RigmeshConnect> rigmesh_connect;
@@ -1114,6 +1134,21 @@ int main(int argc, char **argv) {
             fetch_delay = 2000;
             next_rigmesh_connect = now;
             rigmesh_delay = 2000;
+          } else if (command->kind == controls::Kind::anon_preset ||
+                     command->kind == controls::Kind::anon_scope ||
+                     command->kind == controls::Kind::anon_engine ||
+                     command->kind == controls::Kind::anon_seed ||
+                     command->kind == controls::Kind::anon_preview) {
+            if (command->kind == controls::Kind::anon_preset) anon_cfg.preset = command->value;
+            else if (command->kind == controls::Kind::anon_scope)
+              anon_cfg.scope = static_cast<controls::AnonScope>(command->value);
+            else if (command->kind == controls::Kind::anon_engine)
+              anon_cfg.engine = static_cast<controls::AnonEngine>(command->value);
+            else if (command->kind == controls::Kind::anon_seed) anon_cfg.seed = command->u32;
+            else if (command->kind == controls::Kind::anon_preview) anon_cfg.preview = (command->value != 0);
+            if (anon_cfg.preview) wasapi.start();
+            anonymizer.apply_config(anon_cfg);
+            emit_anon_status();
           } else if (voice.client) {
             if (!voice.control(*command)) left = true;
           } else {
@@ -1141,19 +1176,37 @@ int main(int argc, char **argv) {
     } else {
       voice.settings.set_game_only(g_mute, g_deaf, g_vol);
     }
+    emit_anon_status();
     const bool eff_muted = voice.settings.effective_muted();
     const bool eff_deaf = voice.settings.effective_deafened();
     const int eff_vol = voice.settings.effective_volume();
-    if (rigmesh_tx.connected()) {
-      const char ch = rigmesh::active_channel(is_fresh, eff_muted, eff_deaf,
-                                              is_fresh && state->speak,
-                                              is_fresh && state->talk,
-                                              is_fresh && state->radio_talk,
-                                              is_fresh && state->team_talk);
+    if (rigmesh_tx.connected() || anon_cfg.preview) {
+      const char ch = rigmesh_tx.connected()
+                          ? rigmesh::active_channel(is_fresh, eff_muted, eff_deaf,
+                                                    is_fresh && state->speak,
+                                                    is_fresh && state->talk,
+                                                    is_fresh && state->radio_talk,
+                                                    is_fresh && state->team_talk)
+                          : 0;
       auto captured = wasapi.capture_samples();
-      if (ch != 0 && !captured.empty()) rigmesh_tx.send_pcm(ch, captured, now);
-      auto received = rigmesh_tx.poll_receive(eff_deaf, eff_vol);
-      if (!received.empty()) wasapi.render_samples(received);
+      if (!captured.empty()) {
+        if (anon_cfg.preview) {
+          anonymizer.process_rigmesh_inplace(captured, ch != 0 ? ch : 'p', true);
+          if (ch != 0) rigmesh_tx.send_pcm(ch, captured, now);
+          if (!eff_deaf) {
+            auto monitor = captured;
+            rigmesh::scale_pcm_s16le(monitor, eff_vol);
+            wasapi.render_samples(monitor);
+          }
+        } else if (ch != 0) {
+          anonymizer.process_rigmesh_inplace(captured, ch, false);
+          rigmesh_tx.send_pcm(ch, captured, now);
+        }
+      }
+      if (rigmesh_tx.connected()) {
+        auto received = rigmesh_tx.poll_receive(eff_deaf, eff_vol);
+        if (!received.empty()) wasapi.render_samples(received);
+      }
     }
     if (voice.client && discord_audio_active) voice.apply(state, at, now);
     if (controlled && voice.client && discord_audio_active) voice.check_speakers();

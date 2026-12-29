@@ -2,6 +2,8 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace Civ13.Launcher;
 
@@ -28,23 +30,118 @@ public enum VoiceRetry {
     Reinstall, // reinstall the voice app (VoiceInstaller), then restart it
 }
 
+public enum VoiceAnonymizerEngine { Auto = 0, Neural = 1, Dsp = 2 }
+public enum VoiceAnonymizerScope { Off = 0, Proximity = 1, All = 2 }
+public sealed record VoiceAnonymizerPreset(int Id, string Key, string Label);
+
+public sealed record VoiceAnonymizerSettings(
+    VoiceAnonymizerEngine Engine = VoiceAnonymizerEngine.Auto,
+    VoiceAnonymizerScope Scope = VoiceAnonymizerScope.Off,
+    int Preset = 0,
+    uint Seed = 4242) {
+    public const string FileName = "voice-anonymizer.json";
+    public const int MaxPreset = 11;
+
+    public static readonly IReadOnlyList<VoiceAnonymizerPreset> Presets = [
+        new(0, "off", "Off (Natural voice)"),
+        new(1, "raider_deep", "Raider Deep"),
+        new(2, "raider_crisp", "Raider Crisp"),
+        new(3, "neutral_anon", "Neutral Anon"),
+        new(4, "veteran", "Veteran"),
+        new(5, "scout", "Scout"),
+        new(6, "comms_mask", "Comms Mask (Helmet)"),
+        new(7, "seeded", "Random Per-Round (Seeded)"),
+        new(8, "officer", "Civ13 Officer"),
+        new(9, "medic", "Civ13 Medic"),
+        new(10, "partisan", "Civ13 Partisan"),
+        new(11, "nomad", "Civ13 Nomad"),
+    ];
+
+    public static VoiceAnonymizerSettings Load(string root) {
+        var engine = VoiceAnonymizerEngine.Auto;
+        var scope = VoiceAnonymizerScope.Off;
+        var preset = 0;
+        var seed = 4242u;
+        try {
+            var path = Path.Combine(root, FileName);
+            if (File.Exists(path)) {
+                using var doc = JsonDocument.Parse(File.ReadAllText(path));
+                var json = doc.RootElement;
+                if (json.TryGetProperty("engine", out var e) && e.ValueKind == JsonValueKind.String) {
+                    engine = e.GetString() switch {
+                        "neural" => VoiceAnonymizerEngine.Neural,
+                        "dsp" => VoiceAnonymizerEngine.Dsp,
+                        _ => VoiceAnonymizerEngine.Auto,
+                    };
+                }
+                if (json.TryGetProperty("scope", out var s) && s.ValueKind == JsonValueKind.String) {
+                    scope = s.GetString() switch {
+                        "proximity" => VoiceAnonymizerScope.Proximity,
+                        "all" => VoiceAnonymizerScope.All,
+                        _ => VoiceAnonymizerScope.Off,
+                    };
+                }
+                if (json.TryGetProperty("preset", out var p) && p.ValueKind == JsonValueKind.Number && p.TryGetInt32(out var pv))
+                    preset = Math.Clamp(pv, 0, MaxPreset);
+                if (json.TryGetProperty("seed", out var sd) && sd.ValueKind == JsonValueKind.Number && sd.TryGetUInt32(out var sv))
+                    seed = sv;
+            }
+        } catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { }
+        return new VoiceAnonymizerSettings(engine, scope, preset, seed);
+    }
+
+    public void Save(string root) {
+        try {
+            Directory.CreateDirectory(root);
+            var obj = new JsonObject {
+                ["schema"] = 1,
+                ["engine"] = VoiceWire.EngineWord(Engine),
+                ["scope"] = VoiceWire.ScopeWord(Scope),
+                ["preset"] = Math.Clamp(Preset, 0, MaxPreset),
+                ["seed"] = Seed,
+            };
+            File.WriteAllText(Path.Combine(root, FileName), obj.ToJsonString());
+        } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
+}
+
 public abstract record VoiceEvent;
 public sealed record VoiceStateEvent(VoiceState State) : VoiceEvent;
 public sealed record VoiceSettingsEvent(bool Muted, bool Deafened, int Volume) : VoiceEvent;
 public sealed record VoiceSpeakingEvent(int Id, bool Team, bool On, string Name) : VoiceEvent;
 public sealed record VoiceErrorEvent(string Code, string Text) : VoiceEvent;
 public sealed record VoiceTransportEvent(string Mode) : VoiceEvent;
+public sealed record VoiceAnonymizerEvent(string ActiveEngine, int Preset, VoiceAnonymizerScope Scope,
+    bool Preview, int LatencyTenthsMs, bool GpuReady) : VoiceEvent;
 
 public static class VoiceWire {
     public const int Version = 2;
     public const int MaxVolume = 200;
+    public const int MaxAnonPreset = VoiceAnonymizerSettings.MaxPreset;
     private const string Prefix = "C13V 2 ";
     private static readonly UTF8Encoding Strict = new(false, true);
     private static readonly string[] ErrorCodes = ["token_unreachable", "token_refused", "signin", "discord"];
 
+    public static string EngineWord(VoiceAnonymizerEngine engine) => engine switch {
+        VoiceAnonymizerEngine.Neural => "neural",
+        VoiceAnonymizerEngine.Dsp => "dsp",
+        _ => "auto",
+    };
+
+    public static string ScopeWord(VoiceAnonymizerScope scope) => scope switch {
+        VoiceAnonymizerScope.Proximity => "proximity",
+        VoiceAnonymizerScope.All => "all",
+        _ => "off",
+    };
+
     public static string MuteCommand(bool on) => "mute " + (on ? "1" : "0");
     public static string DeafenCommand(bool on) => "deafen " + (on ? "1" : "0");
     public static string VolumeCommand(int percent) => "volume " + Math.Clamp(percent, 0, MaxVolume).ToString(CultureInfo.InvariantCulture);
+    public static string AnonPresetCommand(int preset) => "anon_preset " + Math.Clamp(preset, 0, MaxAnonPreset).ToString(CultureInfo.InvariantCulture);
+    public static string AnonScopeCommand(VoiceAnonymizerScope scope) => "anon_scope " + ScopeWord(scope);
+    public static string AnonEngineCommand(VoiceAnonymizerEngine engine) => "anon_engine " + EngineWord(engine);
+    public static string AnonSeedCommand(uint seed) => "anon_seed " + seed.ToString(CultureInfo.InvariantCulture);
+    public static string AnonPreviewCommand(bool on) => "anon_preview " + (on ? "1" : "0");
     public const string LeaveCommand = "leave";
     public const string RetryCommand = "retry";
 
@@ -87,6 +184,19 @@ public static class VoiceWire {
                 return new VoiceSpeakingEvent(id, parts[2] == "t", parts[3] == "1", name);
             case "transport" when parts.Length == 2:
                 return parts[1] is "discord" or "rigmesh" or "hybrid" ? new VoiceTransportEvent(parts[1]) : null;
+            case "anon" when parts.Length == 7:
+                if (parts[1] is not ("off" or "dsp" or "neural")) return null;
+                if (!int.TryParse(parts[2], NumberStyles.None, CultureInfo.InvariantCulture, out var preset) || preset > MaxAnonPreset) return null;
+                VoiceAnonymizerScope scope;
+                switch (parts[3]) {
+                    case "off": scope = VoiceAnonymizerScope.Off; break;
+                    case "proximity": scope = VoiceAnonymizerScope.Proximity; break;
+                    case "all": scope = VoiceAnonymizerScope.All; break;
+                    default: return null;
+                }
+                if (parts[4] is not ("0" or "1") || parts[6] is not ("0" or "1")) return null;
+                if (!int.TryParse(parts[5], NumberStyles.None, CultureInfo.InvariantCulture, out var lat) || lat > 99999) return null;
+                return new VoiceAnonymizerEvent(parts[1], preset, scope, parts[4] == "1", lat, parts[6] == "1");
             case "error" when parts.Length == 3:
                 if (!ErrorCodes.Contains(parts[1])) return null;
                 var text = Text(parts[2], 200);
@@ -147,6 +257,12 @@ public sealed class VoiceRun : IDisposable {
     public bool Muted { get; private set; }
     public bool Deafened { get; private set; }
     public int Volume { get; private set; } = 100;
+    public string AnonActiveEngine { get; private set; } = "off";
+    public int AnonPreset { get; private set; }
+    public VoiceAnonymizerScope AnonScope { get; private set; } = VoiceAnonymizerScope.Off;
+    public bool AnonPreview { get; private set; }
+    public int AnonLatencyTenthsMs { get; private set; }
+    public bool AnonGpuReady { get; private set; }
     public VoiceProblem? Problem { get; private set; }
     public bool Ended { get; private set; }
     public int? ExitCode => exitCode;
@@ -245,6 +361,14 @@ public sealed class VoiceRun : IDisposable {
             case VoiceTransportEvent transport:
                 Transport = transport.Mode;
                 break;
+            case VoiceAnonymizerEvent anon:
+                AnonActiveEngine = anon.ActiveEngine;
+                AnonPreset = anon.Preset;
+                AnonScope = anon.Scope;
+                AnonPreview = anon.Preview;
+                AnonLatencyTenthsMs = anon.LatencyTenthsMs;
+                AnonGpuReady = anon.GpuReady;
+                break;
         }
     }
 
@@ -253,6 +377,11 @@ public sealed class VoiceRun : IDisposable {
     public bool SetMuted(bool on) => Command(VoiceWire.MuteCommand(on));
     public bool SetDeafened(bool on) => Command(VoiceWire.DeafenCommand(on));
     public bool SetVolume(int percent) => Command(VoiceWire.VolumeCommand(percent));
+    public bool SetAnonPreset(int preset) => Command(VoiceWire.AnonPresetCommand(preset));
+    public bool SetAnonScope(VoiceAnonymizerScope scope) => Command(VoiceWire.AnonScopeCommand(scope));
+    public bool SetAnonEngine(VoiceAnonymizerEngine engine) => Command(VoiceWire.AnonEngineCommand(engine));
+    public bool SetAnonSeed(uint seed) => Command(VoiceWire.AnonSeedCommand(seed));
+    public bool SetAnonPreview(bool on) => Command(VoiceWire.AnonPreviewCommand(on));
     public bool Leave() => Command(VoiceWire.LeaveCommand);
     public bool AskAgain() => Command(VoiceWire.RetryCommand);
 
@@ -265,6 +394,7 @@ public sealed class VoiceSession : IDisposable {
     private readonly Func<VoiceRun?> start;
     private readonly Func<bool> gameRunning;
     private readonly Action? close;
+    private Action<VoiceAnonymizerSettings>? onAnonSaved;
     private bool reinstalling;
 
     public VoiceRun? Run { get; private set; }
@@ -272,6 +402,14 @@ public sealed class VoiceSession : IDisposable {
     public bool Muted { get; private set; }
     public bool Deafened { get; private set; }
     public int Volume { get; private set; } = 100;
+    public VoiceAnonymizerEngine AnonEngine { get; private set; } = VoiceAnonymizerEngine.Auto;
+    public VoiceAnonymizerScope AnonScope { get; private set; } = VoiceAnonymizerScope.Off;
+    public int AnonPreset { get; private set; }
+    public uint AnonSeed { get; private set; } = 4242;
+    public bool AnonPreview { get; private set; }
+    public string AnonActiveEngine => Run?.AnonActiveEngine ?? "off";
+    public int AnonLatencyTenthsMs => Run?.AnonLatencyTenthsMs ?? 0;
+    public bool AnonGpuReady => Run?.AnonGpuReady ?? false;
     // Set when a start failed outright (no run to read).
     public VoiceProblem? StartProblem { get; private set; }
     public bool GameRunning => gameRunning();
@@ -321,13 +459,48 @@ public sealed class VoiceSession : IDisposable {
         if (run.Muted != Muted) run.SetMuted(Muted);
         if (run.Deafened != Deafened) run.SetDeafened(Deafened);
         if (run.Volume != Volume) run.SetVolume(Volume);
+        if (AnonEngine != VoiceAnonymizerEngine.Auto) run.SetAnonEngine(AnonEngine);
+        if (AnonSeed != 4242u) run.SetAnonSeed(AnonSeed);
+        if (AnonScope != VoiceAnonymizerScope.Off) run.SetAnonScope(AnonScope);
+        if (AnonPreset != 0) run.SetAnonPreset(AnonPreset);
+        if (AnonPreview) run.SetAnonPreview(true);
     }
+
+    public void LoadAnonymizerDefaults(VoiceAnonymizerSettings saved, Action<VoiceAnonymizerSettings>? onSaved = null) {
+        onAnonSaved = onSaved;
+        AnonEngine = saved.Engine;
+        AnonScope = saved.Scope;
+        AnonPreset = Math.Clamp(saved.Preset, 0, VoiceWire.MaxAnonPreset);
+        AnonSeed = saved.Seed;
+        if (Run is { Controls: true, Ended: false }) {
+            Run.SetAnonEngine(AnonEngine);
+            Run.SetAnonSeed(AnonSeed);
+            Run.SetAnonScope(AnonScope);
+            Run.SetAnonPreset(AnonPreset);
+        }
+    }
+
+    private void SaveAnon() => onAnonSaved?.Invoke(new VoiceAnonymizerSettings(AnonEngine, AnonScope, AnonPreset, AnonSeed));
 
     public void Pump() => Run?.Pump();
 
     public void SetMuted(bool on) { Muted = on; Run?.SetMuted(on); }
     public void SetDeafened(bool on) { Deafened = on; Run?.SetDeafened(on); }
     public void SetVolume(int percent) { Volume = Math.Clamp(percent, 0, VoiceWire.MaxVolume); Run?.SetVolume(Volume); }
+    public void SetAnonEngine(VoiceAnonymizerEngine engine) { AnonEngine = engine; Run?.SetAnonEngine(engine); SaveAnon(); }
+    public void SetAnonScope(VoiceAnonymizerScope scope) { AnonScope = scope; Run?.SetAnonScope(scope); SaveAnon(); }
+    public void SetAnonPreset(int preset) {
+        AnonPreset = Math.Clamp(preset, 0, VoiceWire.MaxAnonPreset);
+        // Selecting a persona while Scope is Off automatically activates Proximity Only so it works immediately.
+        if (AnonPreset > 0 && AnonScope == VoiceAnonymizerScope.Off) {
+            AnonScope = VoiceAnonymizerScope.Proximity;
+            Run?.SetAnonScope(AnonScope);
+        }
+        Run?.SetAnonPreset(AnonPreset);
+        SaveAnon();
+    }
+    public void SetAnonSeed(uint seed) { AnonSeed = seed; Run?.SetAnonSeed(seed); SaveAnon(); }
+    public void SetAnonPreview(bool on) { AnonPreview = on; Run?.SetAnonPreview(on); }
     public bool Leave() => Run?.Leave() == true;
 
     // Starts the voice app again for the same game (Retry or Join voice).

@@ -112,6 +112,8 @@ bool mute_all = false, deaf_all = false;
 float output_volume = -1;
 Discord_Call_OnSpeakingStatusChanged speaking_cb = nullptr;
 void *speaking_data = nullptr;
+Discord_Client_UserAudioCapturedCallback audio_cb = nullptr;
+void *audio_data = nullptr;
 
 Discord_ClientResult *result(bool ok) { return new Discord_ClientResult{new bool(ok)}; }
 
@@ -301,6 +303,45 @@ int main() {
       check(!talking, "speaking stopped");
     }
     check(!client.StartCall(99).has_value() && client.GetCall(98).has_value(), "failed start, existing call");
+
+    // StartCallWithAudioCallbacks falls back cleanly to StartCall when absent on Api.
+    {
+      auto fallback_call = client.StartCallWithAudioCallbacks(20, [](int16_t *, uint64_t, int32_t, uint64_t) {});
+      check(fallback_call.has_value(), "StartCallWithAudioCallbacks falls back to StartCall when entry absent");
+    }
+    // When present on Api, captured PCM reaches the callback in place and user data is released cleanly.
+    {
+      sdk::Api with_audio = fake;
+      with_audio.Client_StartCallWithAudioCallbacks = [](Discord_Client *, uint64_t id,
+                                                         Discord_Client_UserAudioReceivedCallback, Discord_FreeFn, void *,
+                                                         Discord_Client_UserAudioCapturedCallback cap_cb,
+                                                         Discord_FreeFn cap_free, void *cap_data,
+                                                         Discord_Call *out) {
+        if (id == 99) {
+          if (cap_free) cap_free(cap_data);
+          return false;
+        }
+        audio_cb = cap_cb;
+        audio_data = cap_data;
+        hold(cap_free, cap_data);
+        out->opaque[0] = handle();
+        return true;
+      };
+      sdk::Client audio_client(with_audio);
+      int16_t pcm[4] = {100, 200, 300, 400};
+      int calls_seen = 0;
+      {
+        auto cb_call = audio_client.StartCallWithAudioCallbacks(
+            20, [&](int16_t *data, uint64_t n, int32_t sr, uint64_t ch) {
+              ++calls_seen;
+              if (sr == 48000 && ch == 1 && n == 4) data[0] = 777;
+            });
+        check(cb_call.has_value() && audio_cb != nullptr, "StartCallWithAudioCallbacks binds capture callback");
+        audio_cb(pcm, 4, 48000, 1, audio_data);
+        check(calls_seen == 1 && pcm[0] == 777, "captured PCM modified in place by audio callback");
+      }
+    }
+
     client.EndCall(20);
     check(ended == 20, "end call");
 
@@ -343,7 +384,7 @@ int main() {
   check(live.empty(), "every string, span and property list the SDK handed over was freed");
   check(bad_frees == 0, "nothing was freed twice or freed that the SDK did not hand over");
   check(handles.empty() && bad_drops == 0, "every handle (client, lobby, call, message, user) was dropped exactly once");
-  check(held.empty() && user_frees == 5, "the client's callback user data was released when it was dropped");
+  check(held.empty() && user_frees == 6, "the client's callback user data was released when it was dropped");
   std::printf("voice-sdk-tests: %d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;
 }
