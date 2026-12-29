@@ -144,6 +144,99 @@ inline std::wstring build_worker_command(const std::filesystem::path &worker_py,
          std::to_wstring(preset_id) + L" --seed " + std::to_wstring(seed);
 }
 
+// Spawns a suspended child process whose stdout is wired to a dedicated pipe
+// while stdin and stderr are attached to NUL and handle inheritance is
+// restricted via PROC_THREAD_ATTRIBUTE_HANDLE_LIST. Detaching stdin avoids a
+// Windows kernel deadlock when civ13-voice.exe holds a blocking synchronous
+// ReadFile on its redirected stdin pipe (Commands::start) while Python's
+// init_sys_streams calls fstat(0); detaching stderr prevents un-drained parent
+// stderr pipes from stalling verbose worker output.
+inline bool spawn_detached_child(std::wstring cmd, const std::wstring &cwd,
+                                 HANDLE &out_stdout_read, PROCESS_INFORMATION &out_pi) {
+  out_stdout_read = nullptr;
+  out_pi = {};
+
+  SECURITY_ATTRIBUTES sa{};
+  sa.nLength = sizeof(sa);
+  sa.bInheritHandle = TRUE;
+  HANDLE h_read = nullptr, h_write = nullptr;
+  if (!CreatePipe(&h_read, &h_write, &sa, 0)) {
+    return false;
+  }
+  SetHandleInformation(h_read, HANDLE_FLAG_INHERIT, 0);
+
+  HANDLE h_nul_in = CreateFileW(
+      L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+      &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  HANDLE h_nul_err = CreateFileW(
+      L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+      &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h_nul_in == INVALID_HANDLE_VALUE || h_nul_err == INVALID_HANDLE_VALUE) {
+    if (h_nul_in != INVALID_HANDLE_VALUE) CloseHandle(h_nul_in);
+    if (h_nul_err != INVALID_HANDLE_VALUE) CloseHandle(h_nul_err);
+    CloseHandle(h_write);
+    CloseHandle(h_read);
+    return false;
+  }
+
+  STARTUPINFOEXW siex{};
+  siex.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+  siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  siex.StartupInfo.hStdInput = h_nul_in;
+  siex.StartupInfo.hStdOutput = h_write;
+  siex.StartupInfo.hStdError = h_nul_err;
+
+  HANDLE inherit_list[3] = {h_nul_in, h_write, h_nul_err};
+  SIZE_T attr_size = 0;
+  InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+  std::vector<uint8_t> attr_buf(attr_size);
+  bool have_attr_list = false;
+  if (attr_size > 0) {
+    auto *attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+    if (InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size)) {
+      if (UpdateProcThreadAttribute(
+              attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+              inherit_list, sizeof(inherit_list), nullptr, nullptr)) {
+        siex.lpAttributeList = attr_list;
+        have_attr_list = true;
+      } else {
+        DeleteProcThreadAttributeList(attr_list);
+      }
+    }
+  }
+
+  DWORD creation_flags = CREATE_SUSPENDED | CREATE_NO_WINDOW;
+  if (have_attr_list) {
+    creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
+  } else {
+    siex.StartupInfo.cb = sizeof(STARTUPINFOW);
+  }
+
+  std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
+  cmd_buf.push_back(L'\0');
+
+  const BOOL created = CreateProcessW(
+      nullptr, cmd_buf.data(), nullptr, nullptr, TRUE,
+      creation_flags, nullptr,
+      cwd.empty() ? nullptr : cwd.c_str(), &siex.StartupInfo, &out_pi);
+
+  if (have_attr_list) {
+    DeleteProcThreadAttributeList(siex.lpAttributeList);
+  }
+  CloseHandle(h_nul_in);
+  CloseHandle(h_nul_err);
+  CloseHandle(h_write);
+
+  if (!created) {
+    CloseHandle(h_read);
+    out_pi = {};
+    return false;
+  }
+
+  out_stdout_read = h_read;
+  return true;
+}
+
 } // namespace detail
 
 // Manages an optional local neural_vc_worker.py subprocess over 127.0.0.1 TCP.
@@ -253,39 +346,11 @@ private:
       return;
     }
 
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-    HANDLE h_read = nullptr, h_write = nullptr;
-    if (!CreatePipe(&h_read, &h_write, &sa, 0)) {
-      CloseHandle(h_job);
-      starting_.store(false, std::memory_order_release);
-      failed_.store(true, std::memory_order_release);
-      return;
-    }
-    SetHandleInformation(h_read, HANDLE_FLAG_INHERIT, 0);
-
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    si.hStdOutput = h_write;
-    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
-
+    HANDLE h_read = nullptr;
     PROCESS_INFORMATION pi{};
-    std::wstring cmd = detail::build_worker_command(worker_py, init_preset, init_seed, block_ms, steps);
-    std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
-    cmd_buf.push_back(L'\0');
+    const std::wstring cmd = detail::build_worker_command(worker_py, init_preset, init_seed, block_ms, steps);
     const std::wstring cwd = worker_py.parent_path().wstring();
-
-    const BOOL created = CreateProcessW(
-        nullptr, cmd_buf.data(), nullptr, nullptr, TRUE,
-        CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr,
-        cwd.empty() ? nullptr : cwd.c_str(), &si, &pi);
-    CloseHandle(h_write);
-
-    if (!created) {
-      CloseHandle(h_read);
+    if (!detail::spawn_detached_child(cmd, cwd, h_read, pi)) {
       CloseHandle(h_job);
       starting_.store(false, std::memory_order_release);
       failed_.store(true, std::memory_order_release);
