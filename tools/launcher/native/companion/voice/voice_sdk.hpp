@@ -37,6 +37,11 @@ typedef void (*Discord_Client_LogCallback)(Discord_String message, Discord_Loggi
                                            void *userData);
 typedef void (*Discord_Client_TokenExpirationCallback)(void *userData);
 typedef void (*Discord_Call_OnSpeakingStatusChanged)(uint64_t userId, bool isPlayingSound, void *userData);
+typedef void (*Discord_Client_UserAudioReceivedCallback)(uint64_t userId, int16_t *data,
+                                                         uint64_t samplesPerChannel, int32_t sampleRate,
+                                                         uint64_t channels, bool *outShouldMute, void *userData);
+typedef void (*Discord_Client_UserAudioCapturedCallback)(int16_t *data, uint64_t samplesPerChannel,
+                                                         int32_t sampleRate, uint64_t channels, void *userData);
 }
 
 namespace civ13::voice::sdk {
@@ -109,6 +114,11 @@ struct Api {
 #define CIV13_VOICE_MEMBER(name, ret, params) ret(*name) params = nullptr;
   CIV13_VOICE_FUNCTIONS(CIV13_VOICE_MEMBER)
 #undef CIV13_VOICE_MEMBER
+  // Optional audio-capture callback entry point (resolved when exported by discord_partner_sdk.dll).
+  bool (*Client_StartCallWithAudioCallbacks)(Discord_Client *, uint64_t,
+                                             Discord_Client_UserAudioReceivedCallback, Discord_FreeFn, void *,
+                                             Discord_Client_UserAudioCapturedCallback, Discord_FreeFn, void *,
+                                             Discord_Call *) = nullptr;
   bool complete() const noexcept {
     bool ok = true;
 #define CIV13_VOICE_PRESENT(name, ret, params) ok = ok && name != nullptr;
@@ -299,6 +309,24 @@ public:
   std::optional<Call> StartCall(uint64_t lobby) {
     Discord_Call call{};
     if (!api_.Client_StartCall(&client_, lobby, &call)) return std::nullopt;
+    return Call(api_, call);
+  }
+  // Starts a lobby call with an optional in-place captured-microphone PCM callback
+  // (Discord_Client_StartCallWithAudioCallbacks). Falls back to StartCall when the
+  // loaded SDK does not export the audio-callback entry point.
+  std::optional<Call> StartCallWithAudioCallbacks(
+      uint64_t lobby, std::function<void(int16_t *, uint64_t, int32_t, uint64_t)> on_captured) {
+    if (!api_.Client_StartCallWithAudioCallbacks || !on_captured) return StartCall(lobby);
+    auto *b = box(std::move(on_captured));
+    using B = std::remove_pointer_t<decltype(b)>;
+    Discord_Call call{};
+    const bool ok = api_.Client_StartCallWithAudioCallbacks(
+        &client_, lobby, nullptr, nullptr, nullptr,
+        [](int16_t *data, uint64_t samples_per_channel, int32_t sample_rate, uint64_t channels, void *user) {
+          static_cast<B *>(user)->f(data, samples_per_channel, sample_rate, channels);
+        },
+        &B::free, b, &call);
+    if (!ok) return std::nullopt;
     return Call(api_, call);
   }
   std::optional<Call> GetCall(uint64_t lobby) {

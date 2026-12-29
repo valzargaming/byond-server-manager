@@ -20,6 +20,9 @@ const Api *load() noexcept {
   found.name = reinterpret_cast<ret(*) params>(reinterpret_cast<void *>(GetProcAddress(dll, "Discord_" #name)));
   CIV13_VOICE_FUNCTIONS(CIV13_VOICE_RESOLVE)
 #undef CIV13_VOICE_RESOLVE
+  found.Client_StartCallWithAudioCallbacks =
+      reinterpret_cast<decltype(found.Client_StartCallWithAudioCallbacks)>(
+          reinterpret_cast<void *>(GetProcAddress(dll, "Discord_Client_StartCallWithAudioCallbacks")));
   if (!found.complete()) {
     FreeLibrary(dll);
     return nullptr;

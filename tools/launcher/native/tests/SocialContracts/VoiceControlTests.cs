@@ -18,6 +18,7 @@ internal static class VoiceControlTests {
         RunLines();
         OlderVoiceApp();
         Session();
+        Anonymizer();
         Levels();
         return assertions;
     }
@@ -37,16 +38,37 @@ internal static class VoiceControlTests {
         Check(VoiceWire.Parse("C13V 2 transport hybrid") is VoiceTransportEvent { Mode: "hybrid" }, "transport hybrid");
         Check(VoiceWire.Parse("C13V 2 transport discord") is VoiceTransportEvent { Mode: "discord" }, "transport discord");
         Check(VoiceWire.Parse("C13V 2 transport invalid") == null, "unknown transport rejected");
+        Check(VoiceWire.Parse("C13V 2 anon off 0 off 0 0 0") is VoiceAnonymizerEvent {
+            ActiveEngine: "off", Preset: 0, Scope: VoiceAnonymizerScope.Off, Preview: false, LatencyTenthsMs: 0, GpuReady: false
+        }, "anon off");
+        Check(VoiceWire.Parse("C13V 2 anon dsp 8 proximity 1 106 0") is VoiceAnonymizerEvent {
+            ActiveEngine: "dsp", Preset: 8, Scope: VoiceAnonymizerScope.Proximity, Preview: true, LatencyTenthsMs: 106, GpuReady: false
+        }, "anon dsp");
+        Check(VoiceWire.Parse("C13V 2 anon neural 11 all 0 1791 1") is VoiceAnonymizerEvent {
+            ActiveEngine: "neural", Preset: 11, Scope: VoiceAnonymizerScope.All, Preview: false, LatencyTenthsMs: 1791, GpuReady: true
+        }, "anon neural");
         foreach (var bad in new[] {
             "Voice connected.", "C13V 1 voice connected", "C13V 2 voice", "C13V 2 voice dancing", "C13V 2 settings 2 0 100", "C13V 2 settings 1 0 201",
             "C13V 2 settings 1 0 -1", "C13V 2 settings 1 0", "C13V 2 speaking x r 1 " + B64("A"), "C13V 2 speaking 1 q 1 " + B64("A"),
             "C13V 2 speaking 1 r 2 " + B64("A"), "C13V 2 speaking 1 r 1 " + B64("  "), "C13V 2 speaking 1 r 1 !!!!", "C13V 2 error boom " + B64("x"),
-            "C13V 2 error discord", "C13V 2 hello", "C13V 2 team -", "C13V 2 error discord " + new string('A', 4000), "", null
+            "C13V 2 error discord", "C13V 2 hello", "C13V 2 team -", "C13V 2 error discord " + new string('A', 4000),
+            "C13V 2 anon magic 1 proximity 0 106 0", "C13V 2 anon dsp 12 proximity 0 106 0", "C13V 2 anon dsp -1 proximity 0 106 0",
+            "C13V 2 anon dsp 1 team 0 106 0", "C13V 2 anon dsp 1 proximity 2 106 0", "C13V 2 anon dsp 1 proximity 0 100000 0",
+            "C13V 2 anon dsp 1 proximity 0 106 2", "C13V 2 anon dsp 1 proximity 0 106", "", null
         })
             Check(VoiceWire.Parse(bad) == null, "rejected: " + (bad == null ? "null" : bad.Length > 40 ? bad[..40] : bad));
         Check(VoiceWire.MuteCommand(true) == "mute 1" && VoiceWire.MuteCommand(false) == "mute 0", "mute command");
         Check(VoiceWire.DeafenCommand(true) == "deafen 1", "deafen command");
         Check(VoiceWire.VolumeCommand(85) == "volume 85" && VoiceWire.VolumeCommand(500) == "volume 200" && VoiceWire.VolumeCommand(-5) == "volume 0", "volume command, clamped");
+        Check(VoiceWire.AnonPresetCommand(8) == "anon_preset 8" && VoiceWire.AnonPresetCommand(99) == "anon_preset 11" && VoiceWire.AnonPresetCommand(-2) == "anon_preset 0", "anon preset command, clamped");
+        Check(VoiceWire.AnonScopeCommand(VoiceAnonymizerScope.Off) == "anon_scope off"
+            && VoiceWire.AnonScopeCommand(VoiceAnonymizerScope.Proximity) == "anon_scope proximity"
+            && VoiceWire.AnonScopeCommand(VoiceAnonymizerScope.All) == "anon_scope all", "anon scope command");
+        Check(VoiceWire.AnonEngineCommand(VoiceAnonymizerEngine.Auto) == "anon_engine auto"
+            && VoiceWire.AnonEngineCommand(VoiceAnonymizerEngine.Neural) == "anon_engine neural"
+            && VoiceWire.AnonEngineCommand(VoiceAnonymizerEngine.Dsp) == "anon_engine dsp", "anon engine command");
+        Check(VoiceWire.AnonSeedCommand(777) == "anon_seed 777", "anon seed command");
+        Check(VoiceWire.AnonPreviewCommand(true) == "anon_preview 1" && VoiceWire.AnonPreviewCommand(false) == "anon_preview 0", "anon preview command");
         Check(VoiceWire.LeaveCommand == "leave" && VoiceWire.RetryCommand == "retry", "leave and retry");
     }
 
@@ -228,6 +250,97 @@ internal static class VoiceControlTests {
         var disposed = false;
         new VoiceSession(() => null, () => running, () => disposed = true, null).Dispose();
         Check(disposed, "the session releases its game handle");
+    }
+
+    private static void Anonymizer() {
+        // Preset catalog: 0..11 including Civ13 personas 8..11.
+        Check(VoiceAnonymizerSettings.Presets.Count == 12, "12 anonymizer presets");
+        Check(VoiceAnonymizerSettings.Presets[0].Key == "off"
+            && VoiceAnonymizerSettings.Presets[7].Key == "seeded"
+            && VoiceAnonymizerSettings.Presets[8].Key == "officer"
+            && VoiceAnonymizerSettings.Presets[9].Key == "medic"
+            && VoiceAnonymizerSettings.Presets[10].Key == "partisan"
+            && VoiceAnonymizerSettings.Presets[11].Key == "nomad", "preset keys match C++ and neural worker");
+
+        // VoiceRun telemetry and commands (level 2 vs level 1).
+        var written = new List<string>();
+        var run = NewRun(written);
+        Check(!run.SetAnonPreset(1) && written.Count == 0, "no anon command before hello");
+        run.Receive("C13V 2 hello");
+        run.Receive("C13V 2 anon neural 10 proximity 1 1791 1");
+        run.Pump();
+        Check(run.AnonActiveEngine == "neural" && run.AnonPreset == 10 && run.AnonScope == VoiceAnonymizerScope.Proximity
+            && run.AnonPreview && run.AnonLatencyTenthsMs == 1791 && run.AnonGpuReady, "run records anon telemetry");
+        Check(run.SetAnonEngine(VoiceAnonymizerEngine.Neural)
+            && run.SetAnonScope(VoiceAnonymizerScope.All)
+            && run.SetAnonPreset(8)
+            && run.SetAnonSeed(9001)
+            && run.SetAnonPreview(true), "run sends anon commands");
+        Check(written.SequenceEqual(["anon_engine neural", "anon_scope all", "anon_preset 8", "anon_seed 9001", "anon_preview 1"]), "anon command order");
+
+        var lvl1Written = new List<string>();
+        var lvl1 = NewRun(lvl1Written, 1);
+        lvl1.Receive("C13V 1 hello");
+        lvl1.Pump();
+        Check(!lvl1.SetAnonPreset(1) && !lvl1.SetAnonScope(VoiceAnonymizerScope.All) && lvl1Written.Count == 0, "level 1 never receives anon commands");
+
+        // VoiceSession: auto-enabling proximity scope, saving callback, and re-sending choices across Restart().
+        var runs = new List<(VoiceRun Run, List<string> Written)>();
+        VoiceRun Start() {
+            var w = new List<string>();
+            var r = NewRun(w);
+            runs.Add((r, w));
+            return r;
+        }
+        var first = Start();
+        var saved = new List<VoiceAnonymizerSettings>();
+        var session = new VoiceSession(Start, () => true, null, first);
+        session.LoadAnonymizerDefaults(new VoiceAnonymizerSettings(), saved.Add);
+        first.Receive("C13V 2 hello");
+        first.Pump();
+        session.SetAnonPreset(9);
+        Check(session.AnonPreset == 9 && session.AnonScope == VoiceAnonymizerScope.Proximity, "picking a persona enables proximity scope");
+        Check(runs[0].Written.SequenceEqual(["anon_scope proximity", "anon_preset 9"]), "auto-scope sent before preset");
+        Check(saved.Count == 1 && saved[^1] == new VoiceAnonymizerSettings(VoiceAnonymizerEngine.Auto, VoiceAnonymizerScope.Proximity, 9, 4242), "settings persisted on preset change");
+
+        session.SetAnonEngine(VoiceAnonymizerEngine.Dsp);
+        session.SetAnonSeed(7331);
+        session.SetAnonScope(VoiceAnonymizerScope.All);
+        session.SetAnonPreview(true);
+        Check(session.Restart(), "restart voice session");
+        runs[1].Run.Receive("C13V 2 hello");
+        runs[1].Run.Pump();
+        Check(runs[1].Written.SequenceEqual([
+            "anon_engine dsp", "anon_seed 7331", "anon_scope all", "anon_preset 9", "anon_preview 1"
+        ]), "non-default anonymizer choices follow to the restarted run");
+
+        // LoadAnonymizerDefaults onto an already-ready run pushes all 4 persistent fields immediately.
+        runs[1].Written.Clear();
+        session.LoadAnonymizerDefaults(new VoiceAnonymizerSettings(VoiceAnonymizerEngine.Neural, VoiceAnonymizerScope.Proximity, 11, 1337), saved.Add);
+        Check(runs[1].Written.SequenceEqual(["anon_engine neural", "anon_seed 1337", "anon_scope proximity", "anon_preset 11"]), "loaded defaults applied to live run");
+
+        // Disk persistence round-trip and corrupt-file safety in a temp directory.
+        var dir = Path.Combine(Path.GetTempPath(), "civ13-voiceanon-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try {
+            var missing = VoiceAnonymizerSettings.Load(dir);
+            Check(missing == new VoiceAnonymizerSettings(VoiceAnonymizerEngine.Auto, VoiceAnonymizerScope.Off, 0, 4242), "missing file gives defaults");
+
+            var custom = new VoiceAnonymizerSettings(VoiceAnonymizerEngine.Neural, VoiceAnonymizerScope.All, 10, 998877);
+            custom.Save(dir);
+            var loaded = VoiceAnonymizerSettings.Load(dir);
+            Check(loaded == custom, "settings round-trip");
+
+            File.WriteAllText(Path.Combine(dir, VoiceAnonymizerSettings.FileName), "{\"engine\":\"dsp\",\"scope\":\"proximity\",\"preset\":99,\"seed\":12}");
+            var clamped = VoiceAnonymizerSettings.Load(dir);
+            Check(clamped == new VoiceAnonymizerSettings(VoiceAnonymizerEngine.Dsp, VoiceAnonymizerScope.Proximity, VoiceAnonymizerSettings.MaxPreset, 12), "out-of-range preset clamped");
+
+            File.WriteAllText(Path.Combine(dir, VoiceAnonymizerSettings.FileName), "{not valid json");
+            var fallback = VoiceAnonymizerSettings.Load(dir);
+            Check(fallback == new VoiceAnonymizerSettings(VoiceAnonymizerEngine.Auto, VoiceAnonymizerScope.Off, 0, 4242), "corrupt json gives safe defaults");
+        } finally {
+            Directory.Delete(dir, true);
+        }
     }
 
     private static void Levels() {

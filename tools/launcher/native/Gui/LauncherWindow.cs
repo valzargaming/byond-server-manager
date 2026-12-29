@@ -2509,6 +2509,7 @@ internal sealed partial class LauncherWindow : Form {
         voiceDialog?.Close();
         voiceDialog = null;
         old?.Dispose();
+        session.LoadAnonymizerDefaults(VoiceAnonymizerSettings.Load(root), saved => saved.Save(root));
         session.Arrived += () => {
             try { BeginInvoke(() => { if (ReferenceEquals(voiceSession, session)) session.Pump(); }); }
             catch (Exception e) when (e is InvalidOperationException or ObjectDisposedException) { }
