@@ -49,6 +49,16 @@ description: Change the Civ13 launcher or server-management library safely - whe
   move plans.
 - Window layout and visual changes are an art and UI job; keep to existing
   controls and patterns otherwise.
+- Onboarding a new BYOND game hosted through the BYOND server manager requires:
+  (1) a static HTTPS BYOND join redirect page in `Civ13/civ13.github.io`
+  (`<slug>/index.html`, validated by `tools/test_persistence_join.py`) pointing
+  to the game's front-door/gateway `byond://` address,
+  (2) a dedicated Discord status channel under `❗ Important ❗` (`#<slug>-0`)
+  AND a dedicated Discord category (`<Game Name>` with `#<slug>`, `#ooc-<slug>`,
+  `#lobby-<slug>`, `#asay-<slug>`, `#ic-<slug>`), and
+  (3) `"play": {"url": "https://..."}` on its `status_channels` / `servers`
+  entry in Centurion (`profile.json` / `bot.php`) so the live Discord status
+  card displays a **Play** link button.
 - While Civ13/Civ13 still has `tools/launcher/` and
   `tools/server-management/`, open a matching Civ13 PR with the same change.
 
