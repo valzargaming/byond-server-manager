@@ -23,7 +23,14 @@
         { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-client-php" },
         { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-capture" },
         { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-byond" },
-        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-network" }
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-network" },
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-video" },
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-ml" },
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-build" },
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-mcp" },
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-web" },
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-stream-avatar" },
+        { "type": "vcs", "url": "https://github.com/Valgorithms/rigmesh-doctor" }
     ],
     "require": {
         "php": "^8.6",
