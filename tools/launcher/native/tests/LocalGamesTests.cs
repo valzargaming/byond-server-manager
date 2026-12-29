@@ -37,6 +37,10 @@ static class LocalGamesTests {
         }
 
         Require(LocalGames.GuideUrl("deep-crew", "Troubleshooting") == "https://github.com/Civ13/Civ13/blob/master/docs/hosting/deep-crew.md#troubleshooting", "guide part");
+        Require(LocalGames.GuideUrl("extraction", "Setup") == "https://github.com/Civ13/Civ13/blob/master/docs/hosting/extraction.md#setup", "extraction guide part");
+        Require(LocalGames.GuideUrl("titanfall", "Setup") == "https://github.com/Civ13/Civ13/blob/master/docs/hosting/titanfall.md#setup", "titanfall guide part");
+        Require(LocalGames.Step(control, "game-on", "extraction", true).ArgumentList.TakeLast(4).SequenceEqual(["game-on", "--game", "extraction", "--apply"]), "extraction on argv");
+        Require(LocalGames.Step(control, "game-on", "titanfall", true).ArgumentList.TakeLast(4).SequenceEqual(["game-on", "--game", "titanfall", "--apply"]), "titanfall on argv");
         Require(LocalGames.GuideUrl(null) == "https://github.com/Civ13/Civ13/blob/master/docs/hosting/README.md", "guide index");
         Require(LocalGames.GuideParts.SequenceEqual(["Setup", "Management", "Configuration", "Troubleshooting"]), "guide parts");
         Refuses(() => LocalGames.GuideUrl("tdm", "Secrets"), "an unknown guide part");
