@@ -611,16 +611,68 @@ public static class LocalHosting {
         return (exit, output, null);
     }
 
+    // Cached parsed metadata for a group config file, validated with a racy-clean mtime+length check so
+    // frequent status polls avoid redundant disk reads, JSON parsing, and SHA-256 hashing while still
+    // seeing rapid edits immediately.
+    private sealed record CachedGroupConfig(DateTime LastWriteUtc, long Length, byte[] Bytes, string Sha256Hex,
+        string? Root, string? GroupName, IReadOnlyList<GroupRegion>? Regions);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, CachedGroupConfig> GroupConfigCache = new(StringComparer.OrdinalIgnoreCase);
+
+    private static CachedGroupConfig ReadGroupConfigCached(string configPath) {
+        var fullPath = Path.GetFullPath(configPath);
+        var info = new FileInfo(fullPath);
+        if (!info.Exists) {
+            GroupConfigCache.TryRemove(fullPath, out _);
+            throw new FileNotFoundException("The group config does not exist.", fullPath);
+        }
+        var mtime = info.LastWriteTimeUtc;
+        var length = info.Length;
+        var nowUtc = DateTime.UtcNow;
+        if (GroupConfigCache.TryGetValue(fullPath, out var existing) && existing.LastWriteUtc == mtime && existing.Length == length) {
+            // Racy-clean guard: if modified over 100ms ago, trust mtime+length without reading disk.
+            if ((nowUtc - mtime).TotalMilliseconds >= 100) return existing;
+            var checkBytes = File.ReadAllBytes(fullPath);
+            if (checkBytes.AsSpan().SequenceEqual(existing.Bytes)) return existing;
+            return ParseAndCacheGroupConfig(fullPath, mtime, checkBytes);
+        }
+        var bytes = File.ReadAllBytes(fullPath);
+        return ParseAndCacheGroupConfig(fullPath, mtime, bytes);
+    }
+
+    private static CachedGroupConfig ParseAndCacheGroupConfig(string fullPath, DateTime mtime, byte[] bytes) {
+        // shard_group.py accepts BOM-prefixed configs and hashes the original bytes.
+        var bom = bytes.AsSpan().StartsWith(new byte[] { 0xef, 0xbb, 0xbf }) ? 3 : 0;
+        using var settings = JsonDocument.Parse(bytes.AsMemory(bom));
+        var json = settings.RootElement;
+        string? root = null;
+        string? groupName = null;
+        IReadOnlyList<GroupRegion>? regions = null;
+        if (json.ValueKind == JsonValueKind.Object) {
+            root = Str(json, "root");
+            groupName = Str(json, "group");
+            if (json.TryGetProperty("regions", out var list) && list.ValueKind == JsonValueKind.Array) {
+                var found = new List<(string Id, string Name, int Port, int TransferPort)>();
+                foreach (var region in list.EnumerateArray().Take(MaxRegions)) {
+                    if (region.ValueKind != JsonValueKind.Object || Str(region, "id") is not { } id || !RegionId.IsMatch(id)) continue;
+                    found.Add((id, Clean(Str(region, "name") ?? id), OptionalPort(region, "port"), OptionalPort(region, "transfer_port")));
+                }
+                if (found.Count > 0) {
+                    var mainland = Str(json, "mainland") ?? found[0].Id;
+                    regions = found.Select(region => new GroupRegion(region.Id, region.Name, region.Id == mainland, region.Port, region.TransferPort)).ToList();
+                }
+            }
+        }
+        var cached = new CachedGroupConfig(mtime, bytes.LongLength, bytes, Convert.ToHexString(SHA256.HashData(bytes)), root, groupName, regions);
+        GroupConfigCache[fullPath] = cached;
+        return cached;
+    }
+
     private static (string Output, DateTimeOffset SampledAt)? ReadGroupStatusSnapshot(HostGroup group, DateTimeOffset now) {
         const int MaxSnapshotBytes = 8 * 1024 * 1024;
         const int FreshForSeconds = 20;
         try {
-            byte[] config = File.ReadAllBytes(group.Config);
-            // shard_group.py accepts BOM-prefixed configs and hashes the original bytes.
-            int bom = config.AsSpan().StartsWith(new byte[] { 0xef, 0xbb, 0xbf }) ? 3 : 0;
-            using var settings = JsonDocument.Parse(config.AsMemory(bom));
-            if (settings.RootElement.ValueKind != JsonValueKind.Object ||
-                Str(settings.RootElement, "root") is not { Length: > 0 } root || !Path.IsPathFullyQualified(root))
+            var config = ReadGroupConfigCached(group.Config);
+            if (config.Root is not { Length: > 0 } root || !Path.IsPathFullyQualified(root))
                 return null;
             using var stream = new FileStream(Path.Combine(root, "launcher-host-status.json"),
                 FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
@@ -633,9 +685,9 @@ public static class LocalHosting {
                 !schema.TryGetInt32(out var version) || version != 1 ||
                 !record.TryGetProperty("sampled_at", out var stamp) || stamp.ValueKind != JsonValueKind.Number ||
                 !stamp.TryGetInt64(out var sampled) || sampled < seconds - FreshForSeconds || sampled > seconds + 2 ||
-                !string.Equals(Str(record, "config_sha256"), Convert.ToHexString(SHA256.HashData(config)), StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(Str(record, "config_sha256"), config.Sha256Hex, StringComparison.OrdinalIgnoreCase) ||
                 !record.TryGetProperty("status", out var report) || report.ValueKind != JsonValueKind.Object || !Bool(report, "ok") ||
-                !string.Equals(Str(report, "group"), Str(settings.RootElement, "group"), StringComparison.Ordinal) ||
+                !string.Equals(Str(report, "group"), config.GroupName, StringComparison.Ordinal) ||
                 !report.TryGetProperty("regions", out var regions) || regions.ValueKind != JsonValueKind.Object ||
                 !regions.EnumerateObject().Any() || regions.EnumerateObject().Any(region => region.Value.ValueKind != JsonValueKind.Object))
                 return null;
@@ -648,18 +700,8 @@ public static class LocalHosting {
     // The regions of the group config (control.group), in its order, for choosing which ones to update.
     // The mainland is the config's "mainland", or the first region, as shard_group.py decides it.
     public static IReadOnlyList<GroupRegion> GroupRegions(HostGroup group) {
-        using var document = JsonDocument.Parse(File.ReadAllText(group.Config));
-        var json = document.RootElement;
-        if (json.ValueKind != JsonValueKind.Object || !json.TryGetProperty("regions", out var list) || list.ValueKind != JsonValueKind.Array)
-            throw new InvalidDataException("The group config lists no regions.");
-        var found = new List<(string Id, string Name, int Port, int TransferPort)>();
-        foreach (var region in list.EnumerateArray().Take(MaxRegions)) {
-            if (region.ValueKind != JsonValueKind.Object || Str(region, "id") is not { } id || !RegionId.IsMatch(id)) continue;
-            found.Add((id, Clean(Str(region, "name") ?? id), OptionalPort(region, "port"), OptionalPort(region, "transfer_port")));
-        }
-        if (found.Count == 0) throw new InvalidDataException("The group config lists no regions.");
-        var mainland = Str(json, "mainland") ?? found[0].Id;
-        return found.Select(region => new GroupRegion(region.Id, region.Name, region.Id == mainland, region.Port, region.TransferPort)).ToList();
+        var config = ReadGroupConfigCached(group.Config);
+        return config.Regions ?? throw new InvalidDataException("The group config lists no regions.");
     }
 
     private static int OptionalPort(JsonElement json, string name) =>

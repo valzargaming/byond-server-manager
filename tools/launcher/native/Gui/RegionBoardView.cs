@@ -69,14 +69,41 @@ internal sealed class RegionBoardView : ScrollableControl {
     public IReadOnlyList<RegionCard> Cards => cards;
 
     public void ShowCards(IReadOnlyList<RegionCard> shown, bool? coordinatorRunning, string checkedAt) {
+        var nextMessage = shown.Count == 0 ? "No regions reported." : null;
+        var unchanged = layout != null && !messageIsError && message == nextMessage && coordinator == coordinatorRunning
+            && checkedText.Length == checkedAt.Length && CardsEqual(cards, shown);
         cards = shown;
         coordinator = coordinatorRunning;
         checkedText = checkedAt;
-        message = shown.Count == 0 ? "No regions reported." : null;
+        message = nextMessage;
         messageIsError = false;
         if (Choosable && shown.Count > 0 && shown.All(card => card.Id != selected)) selected = shown[0].Id;
+        if (unchanged) {
+            Invalidate(new Rectangle(0, 0, ClientSize.Width, layout!.Summary));
+            return;
+        }
         AccessibleDescription = string.Join(" ", shown.Select(card => card.Describe()));
         Relayout();
+    }
+
+    private static bool CardsEqual(IReadOnlyList<RegionCard> left, IReadOnlyList<RegionCard> right) {
+        if (left.Count != right.Count) return false;
+        for (var i = 0; i < left.Count; i++) {
+            var a = left[i];
+            var b = right[i];
+            if (a.Id != b.Id || a.Name != b.Name || a.Mainland != b.Mainland || a.Run != b.Run || a.RunText != b.RunText
+                || a.Players != b.Players || a.Build != b.Build || a.BuildText != b.BuildText || a.Activity != b.Activity
+                || a.Notes != b.Notes || a.Problem != b.Problem || a.Host != b.Host || a.Clock != b.Clock
+                || a.Revision != b.Revision || a.LastSuccessfulSave != b.LastSuccessfulSave
+                || a.Problems.Count != b.Problems.Count) return false;
+            for (var p = 0; p < a.Problems.Count; p++) {
+                var pa = a.Problems[p];
+                var pb = b.Problems[p];
+                if (pa.Kind != pb.Kind || pa.Text != pb.Text || pa.NextStep != pb.NextStep || pa.Severity != pb.Severity
+                    || pa.Stamp != pb.Stamp || pa.FullText != pb.FullText || !pa.Fixes.SequenceEqual(pb.Fixes)) return false;
+            }
+        }
+        return true;
     }
 
     // Keeps the last rows on screen under the message when a status check fails, so a blip does not blank the board.

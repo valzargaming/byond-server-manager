@@ -319,6 +319,16 @@ public static class HostBoard {
         line.StartsWith("[3/5]", StringComparison.Ordinal) || line.StartsWith("[4/5]", StringComparison.Ordinal) ||
         line.StartsWith("[5/5]", StringComparison.Ordinal) ? false : current;
 
+    // Extracts the current "[N/5] ..." headline from deploy.bat output for live progress display on the Host tab.
+    public static string? DeployPhase(string? current, string line) {
+        var trimmed = line.Trim();
+        if (trimmed.Length >= 5 && trimmed[0] == '[' && trimmed[1] is >= '1' and <= '5'
+            && trimmed[2] == '/' && trimmed[3] == '5' && trimmed[4] == ']') {
+            return trimmed.Length > 96 ? trimmed[..96].TrimEnd() + "..." : trimmed;
+        }
+        return current;
+    }
+
     public static bool IsPriorityRegion(string statusOutput, string region) {
         if (LastObject(statusOutput) is not { } document) return false;
         using (document) {
