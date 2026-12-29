@@ -553,6 +553,7 @@ var paths = new HostPaths("C:/g.json", "C:/store");
         try { Directory.Delete(dir, recursive: true); } catch (IOException) { }
     }
 }
+await HeadlessCliTests.RunAsync(Check, t0);
 Console.WriteLine($"Manager tests passed: {assertions} assertions");
 
 sealed class FakeClock(DateTimeOffset now) : IClock {
