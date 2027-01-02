@@ -65,7 +65,7 @@ internal sealed partial class LauncherWindow {
             regionsRowName = rowName;
             ShowUpdatesGroup();
         } else if (profile.Control != null) (serverUpdate, serverCheckButton, serverUpdateButton) = Row("Server", () => RequestServerUpdateCheck(force: true), () => HostAction("update", "Update"));
-        if (profile.Bot != null) (botUpdate, botCheckButton, botUpdateButton) = Row("Civilizationbot", CheckBotUpdate, UpdateBot);
+        if (profile.Bot != null) (botUpdate, botCheckButton, botUpdateButton) = Row("Civilizationbot", () => CheckBotUpdate(), UpdateBot);
         card.Controls.Add(layout);
         rootStack.Controls.Add(card);
 
@@ -75,7 +75,7 @@ internal sealed partial class LauncherWindow {
                        ? "Checking only fetches; nothing changes until you press a button. Save, update and restart builds the update beside the " +
                          "running worlds, then hands each running region you tick over to it: its players see a frozen world while it saves and the new build loads, then reconnect within seconds. A region that will not save or load keeps running on its old build. "
                        : "Checking only fetches; nothing changes until you press Update. The server must be stopped before it updates. ") +
-                   "Updating the bot stops it, pulls main and starts it again."
+                   "Civilizationbot updates automatically whenever possible (and on bot restarts by default; adjust on the Civilizationbot tab), or at once via Update."
         };
         rootStack.Controls.Add(note);
         page.Controls.Add(rootStack);
@@ -231,17 +231,22 @@ internal sealed partial class LauncherWindow {
         if (hostPage != null) tabs.SelectedTab = hostPage;
     }
 
-    private async Task CheckBotUpdate() {
+    private async Task CheckBotUpdate(bool allowAutoApply = true) {
         if (host?.Bot is not { } bot || botUpdate == null || checkingBot) return;
         checkingBot = true;
         SyncCheckButtons();
+        UpdateCheck? latestCheck = null;
         try {
             botUpdate.Set(Tone.Idle, Glyph.Arc, "Checking", "");
-            botCheck = await Check("bot", () => LocalHosting.RunCaptured(LocalBot.Control(bot, "check-update")));
+            latestCheck = botCheck = await Check("bot", () => LocalHosting.RunCaptured(LocalBot.Control(bot, "check-update")));
             ShowCheck(botCheck, botUpdate, botUpdateButton);
         } finally {
             checkingBot = false;
             SyncCheckButtons();
+        }
+        if (allowAutoApply && !renderMode && !botBusy && latestCheck is { Ok: true, HasUpdate: true, CanUpdate: true }) {
+            var settings = BotAutoUpdate.Load(root);
+            if (settings.Enabled) await AutoApplyBotUpdate(bot, settings);
         }
     }
 

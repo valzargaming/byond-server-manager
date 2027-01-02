@@ -77,12 +77,46 @@ public static class BotCommand {
         return 0;
     }
 
+    // Civ13.exe --bot auto-update [on|stopped-only|off] [--root FOLDER]: shows or sets automatic bot updates
+    // (BotAutoUpdate; on with bot restarts enabled by default).
+    public const string AutoUpdateAction = "auto-update";
+    private const string AutoUpdateUsage = "Usage: --bot auto-update [on|stopped-only|off] [--root <absolute folder>]";
+
+    public static (BotAutoUpdate.Settings? Settings, string? Root) ParseAutoUpdate(string[] args) {
+        if (args.Length < 2 || args[0] != Option || args[1] != AutoUpdateAction) throw new ArgumentException(AutoUpdateUsage);
+        var rest = args[2..];
+        BotAutoUpdate.Settings? settings = null;
+        string? root = null;
+        if (rest.Length is 1 or 3 && rest[0] is "on" or "stopped-only" or "off") {
+            settings = rest[0] switch {
+                "on" => new BotAutoUpdate.Settings(true, true),
+                "stopped-only" => new BotAutoUpdate.Settings(true, false),
+                _ => new BotAutoUpdate.Settings(false, false),
+            };
+            rest = rest[1..];
+        }
+        if (rest.Length == 2 && rest[0] == "--root") { root = LocalDreamDaemon.RequirePath(rest[1]); rest = []; }
+        if (rest.Length != 0) throw new ArgumentException(AutoUpdateUsage);
+        return (settings, root);
+    }
+
+    public static int AutoUpdate(string root, BotAutoUpdate.Settings? update, TextWriter output) {
+        if (update is { } value) BotAutoUpdate.Save(root, value);
+        var current = BotAutoUpdate.Load(root);
+        output.WriteLine(!current.Enabled
+            ? "Civilizationbot automatic updates are off."
+            : current.AllowRestart
+                ? "Civilizationbot updates automatically whenever possible, including on bot starts/restarts and restarting a running bot when updates arrive."
+                : "Civilizationbot updates automatically when stopped or starting/restarting; running bots are not restarted automatically.");
+        return 0;
+    }
+
     public static HostBot Load(string root) {
         var host = LocalHosting.Load(root) ?? throw new IOException("No host.json in " + root + "; configure local hosting first.");
         return host.Bot ?? throw new IOException("host.json has no \"bot\" section.");
     }
 
-    public static async Task<int> Run(string action, HostBot bot, TextWriter output, Hooks hooks) {
+    public static async Task<int> Run(string action, HostBot bot, TextWriter output, Hooks hooks, bool autoUpdate = false) {
         switch (action) {
             case "status": {
                 var status = Status(bot, hooks);
@@ -111,8 +145,8 @@ public static class BotCommand {
                 return result.Ok ? 0 : 1;
             }
             case "stop": return await Stop(bot, output, hooks) ? 0 : 1;
-            case "start": return await Start(bot, output, hooks) ? 0 : 1;
-            case "restart": return await Stop(bot, output, hooks) && await Start(bot, output, hooks) ? 0 : 1;
+            case "start": return await Start(bot, output, hooks, autoUpdate) ? 0 : 1;
+            case "restart": return await Stop(bot, output, hooks) && await Start(bot, output, hooks, autoUpdate) ? 0 : 1;
             default: throw new ArgumentException("Unsupported bot action.", nameof(action));
         }
     }
@@ -133,11 +167,15 @@ public static class BotCommand {
         return false;
     }
 
-    private static async Task<bool> Start(HostBot bot, TextWriter output, Hooks hooks) {
+    private static async Task<bool> Start(HostBot bot, TextWriter output, Hooks hooks, bool autoUpdate = false) {
         var status = Status(bot, hooks);
         if (!status.Ok) { output.WriteLine("Status failed: " + status.Error); return false; }
         if (StopBlocksStart(status, output)) return false;
         if (status.Running) { output.WriteLine("Civilizationbot is already running."); return true; }
+        if (autoUpdate) {
+            var attempt = LocalBot.TryAutoUpdate(bot, hooks.Run);
+            if (attempt.Updated || !attempt.Ok) output.WriteLine(attempt.Describe());
+        }
         int exit;
         string text;
         try { (exit, text) = hooks.Run(DetachedStart(bot)); }

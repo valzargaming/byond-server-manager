@@ -12,6 +12,18 @@ namespace Civ13.Launcher;
 // launcher window owns so the bot stops when the launcher closes.
 public sealed record BotStatus(bool Ok, bool Running, bool StopPending, string? StdoutLog, string? StderrLog, string? Error);
 
+// Outcome of a non-fatal automatic control.php update attempt: a skipped or refused update never blocks starting the bot.
+public sealed record BotUpdateAttempt(bool Ok, bool Updated, string? Before, string? Commit, string? Failure) {
+    public string Describe() {
+        if (!Ok) return "Civilizationbot auto-update skipped: " + (Failure ?? "update refused") + ".";
+        if (Updated) return $"Civilizationbot updated ({Short(Before)} -> {Short(Commit)}).";
+        return Commit is { Length: > 0 } sha ? $"Civilizationbot is up to date ({Short(sha)})." : "Civilizationbot is up to date.";
+    }
+
+    private static string Short(string? sha) =>
+        string.IsNullOrEmpty(sha) ? "unknown" : sha.Length >= 7 ? sha[..7] : sha;
+}
+
 // One component's answer to check-update: the server (gaia_host.py) and the bot (control.php) share this shape.
 public sealed record UpdateCheck(bool Ok, string Component, string Current, string Available, int Behind, bool CanUpdate, string? Reason, string? Error) {
     public bool HasUpdate => Ok && Behind > 0;
@@ -135,6 +147,34 @@ public static class LocalBot {
         const string prefix = "Portable control failed: ";
         if (line.StartsWith(prefix)) return line[prefix.Length..];
         return line.Length > 0 ? line : $"exit {exit}";
+    }
+
+    // Parses control.php update's JSON summary ({"commit":"...","before":"..."}).
+    public static BotUpdateAttempt ParseUpdate(int exit, string output) {
+        if (exit != 0) return new BotUpdateAttempt(false, false, null, null, FailureText(exit, output));
+        var line = output.Split('\n').Select(text => text.Trim()).LastOrDefault(text => text.StartsWith('{'));
+        if (line == null) return new BotUpdateAttempt(true, false, null, null, null);
+        try {
+            using var document = JsonDocument.Parse(line);
+            var json = document.RootElement;
+            if (json.ValueKind != JsonValueKind.Object) return new BotUpdateAttempt(true, false, null, null, null);
+            var before = Str(json, "before");
+            var commit = Str(json, "commit");
+            var updated = !string.IsNullOrEmpty(before) && !string.IsNullOrEmpty(commit) && !string.Equals(before, commit, StringComparison.OrdinalIgnoreCase);
+            return new BotUpdateAttempt(true, updated, before, commit, null);
+        } catch (JsonException) {
+            return new BotUpdateAttempt(true, false, null, null, null);
+        }
+    }
+
+    // Best-effort fast-forward through control.php update while the bot is stopped; exceptions become a skipped result.
+    public static BotUpdateAttempt TryAutoUpdate(HostBot bot, Func<ProcessStartInfo, (int Exit, string Output)> run) {
+        try {
+            var (exit, output) = run(Control(bot, "update"));
+            return ParseUpdate(exit, output);
+        } catch (Exception e) when (e is IOException or global::System.ComponentModel.Win32Exception or InvalidOperationException or LocalHosting.StepTimedOut) {
+            return new BotUpdateAttempt(false, false, null, null, e.Message);
+        }
     }
 
     // The last maxBytes of a log the bot is still writing, starting at a whole line.

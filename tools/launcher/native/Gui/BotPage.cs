@@ -60,6 +60,38 @@ internal sealed partial class LauncherWindow {
             }
         };
         meta.Controls.Add(autoStart);
+        meta.Controls.Add(new Label { Text = "Auto-update", AutoSize = true, Font = new Font(Font, FontStyle.Bold), Margin = new Padding(0, 5, 12, 2), BackColor = Color.Transparent });
+        var autoUpdateRow = new FlowLayoutPanel { AutoSize = true, Margin = Padding.Empty, WrapContents = true, BackColor = Color.Transparent };
+        var initialAutoUpdate = BotAutoUpdate.Load(root);
+        var autoUpdateBox = new CheckBox {
+            Text = "Update automatically whenever possible (including on start/restart)", AutoSize = true,
+            Margin = new Padding(0, 3, 12, 2), Checked = initialAutoUpdate.Enabled, BackColor = Color.Transparent
+        };
+        var autoRestartBox = new CheckBox {
+            Text = "Restart running bot when updates arrive", AutoSize = true,
+            Margin = new Padding(0, 3, 0, 2), Checked = initialAutoUpdate.AllowRestart, Enabled = initialAutoUpdate.Enabled,
+            BackColor = Color.Transparent
+        };
+        void SaveBotAutoUpdate() {
+            autoRestartBox.Enabled = autoUpdateBox.Checked;
+            if (renderMode) return;
+            var next = new BotAutoUpdate.Settings(autoUpdateBox.Checked, autoRestartBox.Checked);
+            try {
+                BotAutoUpdate.Save(root, next);
+                BotLine(!next.Enabled
+                    ? "Civilizationbot automatic updates off."
+                    : next.AllowRestart
+                        ? "Civilizationbot will update automatically whenever possible, restarting when updates arrive."
+                        : "Civilizationbot will update automatically when stopped or starting/restarting.");
+            } catch (Exception e) when (e is IOException or UnauthorizedAccessException) {
+                BotLine("Could not save the auto-update choice: " + e.Message);
+            }
+        }
+        autoUpdateBox.CheckedChanged += (_, _) => SaveBotAutoUpdate();
+        autoRestartBox.CheckedChanged += (_, _) => SaveBotAutoUpdate();
+        autoUpdateRow.Controls.Add(autoUpdateBox);
+        autoUpdateRow.Controls.Add(autoRestartBox);
+        meta.Controls.Add(autoUpdateRow);
         meta.Controls.Add(new Label { Text = "Log level", AutoSize = true, Font = new Font(Font, FontStyle.Bold), Margin = new Padding(0, 5, 12, 2), BackColor = Color.Transparent });
         var levelRow = new FlowLayoutPanel { AutoSize = true, Margin = Padding.Empty, WrapContents = false, BackColor = Color.Transparent };
         botLogLevel = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 110, Margin = new Padding(0, 2, 8, 2) };
@@ -105,7 +137,7 @@ internal sealed partial class LauncherWindow {
         meta.SetColumnSpan(botState, 2);
         meta.Controls.Add(buttons);
         meta.SetColumnSpan(buttons, 2);
-        for (var row = 0; row < 7; row++) meta.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for (var row = 0; row < 8; row++) meta.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         topCard.Controls.Add(meta);
         layout.Controls.Add(topCard);
 
@@ -263,9 +295,19 @@ internal sealed partial class LauncherWindow {
         await StartBot();
     }
 
-    private Task StartBot() => WithBotBusy(async () => {
+    private Task StartBot() => StartBot(autoUpdate: true, offerRepair: true);
+
+    private Task StartBot(bool autoUpdate, bool offerRepair) => WithBotBusy(() => StartBotUnlocked(autoUpdate, offerRepair));
+
+    private async Task StartBotUnlocked(bool autoUpdate, bool offerRepair) {
         if (botProfile is not { } bot) return;
         if (ownedBot.Running) { BotLine("Civilizationbot is already running from this launcher."); return; }
+        var refreshedForUpdate = false;
+        if (!renderMode && autoUpdate && BotAutoUpdate.Load(root).Enabled) {
+            var attempt = await Task.Run(() => LocalBot.TryAutoUpdate(bot, LocalHosting.RunCaptured));
+            if (attempt.Updated || !attempt.Ok) BotLine(attempt.Describe());
+            refreshedForUpdate = attempt.Updated;
+        }
         ownedBot.Start(LocalBot.Control(bot, "start"));
         botWasOwned = true;
         BotLine("Starting Civilizationbot...");
@@ -274,10 +316,11 @@ internal sealed partial class LauncherWindow {
             botWasOwned = false;
             var failure = LocalBot.FailureText(ownedBot.ExitCode ?? -1, ownedBot.Errors);
             BotLine("Civilizationbot did not start: " + failure);
-            // An older bot refuses to boot on a source-check problem; offer the one-click fix.
-            if (BotRepair.Fixes(failure)) await OfferBotRepair(failure, wasRunning: true);
+            // An older bot refuses to boot on a source-check problem; offer the one-click fix on interactive starts.
+            if (offerRepair && !renderMode && BotRepair.Fixes(failure)) await OfferBotRepair(failure, wasRunning: true);
         }
-    });
+        if (refreshedForUpdate) _ = CheckBotUpdate(allowAutoApply: false);
+    }
 
     private Task StopBot(bool confirm) => WithBotBusy(async () => {
         if (confirm && MessageBox.Show(this, "Stop Civilizationbot? Discord relays and commands pause until it is started again.", "Civ13 Launcher",
@@ -345,9 +388,38 @@ internal sealed partial class LauncherWindow {
         }
         if (wasRunning) {
             botBusy = false;
-            await StartBot();
+            await StartBot(autoUpdate: false, offerRepair: true);
         }
-        await CheckBotUpdate();
+        await CheckBotUpdate(allowAutoApply: false);
+    });
+
+    // Unattended background update triggered by CheckBotUpdate when an update is fast-forwardable (CanUpdate).
+    // Never opens modal dialogs and preserves whether a running bot was owned by this window or started externally.
+    private Task AutoApplyBotUpdate(HostBot bot, BotAutoUpdate.Settings settings) => WithBotBusy(async () => {
+        if (renderMode) return;
+        var (sExit, sOut) = await RunBot("status");
+        var current = LocalBot.ParseStatus(sExit, sOut);
+        if (!BotAutoUpdate.ShouldApplyBackgroundUpdate(settings, botCheck, current)) return;
+        var wasRunning = current.Running;
+        var wasOwned = ownedBot.Running;
+        if (wasRunning) {
+            BotLine("Update available; stopping Civilizationbot to auto-update...");
+            if (!await StopBotAndWait()) return;
+        } else {
+            BotLine("Auto-updating Civilizationbot...");
+        }
+        var attempt = await Task.Run(() => LocalBot.TryAutoUpdate(bot, LocalHosting.RunCaptured));
+        BotLine(attempt.Describe());
+        if (wasRunning) {
+            if (wasOwned) await StartBotUnlocked(autoUpdate: false, offerRepair: false);
+            else {
+                var writer = new StringWriter();
+                await Task.Run(() => BotCommand.Run("start", bot, writer, BotCommand.System, autoUpdate: false));
+                var text = writer.ToString().Trim();
+                if (text.Length > 0) BotLine(text.Replace(Environment.NewLine, " "));
+            }
+        }
+        await CheckBotUpdate(allowAutoApply: false);
     });
 
     // Repair and update: whatever the source check refused for, git brings the checkout back to a clean,
@@ -378,9 +450,9 @@ internal sealed partial class LauncherWindow {
         BotLine(result.Summary);
         if (result.Ok && startAfter) {
             botBusy = false;
-            await StartBot();
+            await StartBot(autoUpdate: false, offerRepair: true);
         }
-        await CheckBotUpdate();
+        await CheckBotUpdate(allowAutoApply: false);
     }
 
     // Forced stop: ends the bot's supervisor and bot.php process trees at once, whoever started them, and

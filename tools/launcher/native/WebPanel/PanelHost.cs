@@ -57,7 +57,7 @@ public sealed class PanelHost : IDisposable {
                 return false;
             }
             (certificate, var authority, _) = PanelCertificates.Ensure(StateDir, loaded.Addresses, DateTimeOffset.UtcNow);
-            var backend = new PanelBackend(host, StateDir, log: log, draw: renderer.Render);
+            var backend = new PanelBackend(host, StateDir, log: log, draw: renderer.Render, launcherRoot: root);
             made = new PanelServer(loaded, StateDir, certificate, authority, backend, log: log);
             startedStop = new CancellationTokenSource();
             var token = startedStop.Token;

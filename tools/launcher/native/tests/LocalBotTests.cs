@@ -146,6 +146,55 @@ static class LocalBotTests {
         Require(!BotAutoStart.ShouldStart(true, stopped with { Ok = false, Error = "Usage" }), "started on an unreadable status");
         Require(!BotAutoStart.ShouldStart(true, null), "started with no status");
 
+        // Automatic bot updates: enabled with bot restarts by default when missing or unreadable, persisted atomically.
+        var updateRoot = Path.Combine(dir, "autoupdate");
+        Require(BotAutoUpdate.Load(updateRoot) == BotAutoUpdate.Settings.Default && BotAutoUpdate.Settings.Default is { Enabled: true, AllowRestart: true },
+            "auto-update with restarts must be enabled by default");
+        BotAutoUpdate.Save(updateRoot, new BotAutoUpdate.Settings(true, false));
+        Require(BotAutoUpdate.Load(updateRoot) == new BotAutoUpdate.Settings(true, false)
+            && File.ReadAllText(Path.Combine(updateRoot, BotAutoUpdate.FileName)) == "{\"enabled\":true,\"allow_restart\":false}",
+            "stopped-only auto-update not saved");
+        BotAutoUpdate.Save(updateRoot, new BotAutoUpdate.Settings(false, false));
+        Require(BotAutoUpdate.Load(updateRoot) == new BotAutoUpdate.Settings(false, false), "auto-update off not saved");
+        BotAutoUpdate.Save(updateRoot, new BotAutoUpdate.Settings(true, true));
+        Require(BotAutoUpdate.Load(updateRoot) == new BotAutoUpdate.Settings(true, true), "auto-update on not saved");
+        foreach (var junk in new[] { "", "not json", "[]", "{\"enabled\":\"no\",\"allow_restart\":0}" }) {
+            File.WriteAllText(Path.Combine(updateRoot, BotAutoUpdate.FileName), junk);
+            Require(BotAutoUpdate.Load(updateRoot) == BotAutoUpdate.Settings.Default, "unreadable auto-update file disabled defaults: " + junk);
+        }
+        Require(BotAutoUpdate.ShouldUpdateBeforeStart(BotAutoUpdate.Settings.Default, stopped)
+            && BotAutoUpdate.ShouldUpdateBeforeStart(new BotAutoUpdate.Settings(true, false), stopped)
+            && !BotAutoUpdate.ShouldUpdateBeforeStart(new BotAutoUpdate.Settings(false, false), stopped)
+            && !BotAutoUpdate.ShouldUpdateBeforeStart(BotAutoUpdate.Settings.Default, stopped with { Running = true })
+            && !BotAutoUpdate.ShouldUpdateBeforeStart(BotAutoUpdate.Settings.Default, stopped with { StopPending = true }),
+            "before-start update eligibility");
+        var readyUpdate = UpdateCheck.Parse("bot", 0, "{\"ok\":true,\"component\":\"bot\",\"current\":\"1111111aaaa\",\"available\":\"2222222bbbb\",\"behind\":2,\"can_update\":true,\"reason\":\"\"}");
+        var dirtyUpdate = UpdateCheck.Parse("bot", 0, "{\"ok\":true,\"component\":\"bot\",\"current\":\"1111111aaaa\",\"available\":\"2222222bbbb\",\"behind\":2,\"can_update\":false,\"reason\":\"local edits retained\"}");
+        var currentUpdate = UpdateCheck.Parse("bot", 0, "{\"ok\":true,\"component\":\"bot\",\"current\":\"1111111aaaa\",\"available\":\"1111111aaaa\",\"behind\":0,\"can_update\":false,\"reason\":\"already up to date\"}");
+        var running = stopped with { Running = true };
+        Require(BotAutoUpdate.ShouldApplyBackgroundUpdate(BotAutoUpdate.Settings.Default, readyUpdate, running), "default auto-update restarts running bot");
+        Require(BotAutoUpdate.ShouldApplyBackgroundUpdate(BotAutoUpdate.Settings.Default, readyUpdate, stopped), "default auto-update updates stopped bot");
+        Require(!BotAutoUpdate.ShouldApplyBackgroundUpdate(new BotAutoUpdate.Settings(true, false), readyUpdate, running)
+            && BotAutoUpdate.ShouldApplyBackgroundUpdate(new BotAutoUpdate.Settings(true, false), readyUpdate, stopped),
+            "stopped-only auto-update must not restart a running bot");
+        Require(!BotAutoUpdate.ShouldApplyBackgroundUpdate(new BotAutoUpdate.Settings(false, true), readyUpdate, stopped), "disabled auto-update applied");
+        Require(!BotAutoUpdate.ShouldApplyBackgroundUpdate(BotAutoUpdate.Settings.Default, dirtyUpdate, stopped), "dirty checkout attempted background update");
+        Require(!BotAutoUpdate.ShouldApplyBackgroundUpdate(BotAutoUpdate.Settings.Default, currentUpdate, running), "up-to-date bot restarted");
+        Require(!BotAutoUpdate.ShouldApplyBackgroundUpdate(BotAutoUpdate.Settings.Default, readyUpdate, running with { StopPending = true }), "pending stop bypassed");
+        Require(!BotAutoUpdate.ShouldApplyBackgroundUpdate(BotAutoUpdate.Settings.Default, readyUpdate, running with { Ok = false }), "unverified status triggered background update");
+
+        // ParseUpdate and TryAutoUpdate: detects fast-forwarded commits, no-op current commits, and non-fatal refusals.
+        var ffAttempt = LocalBot.ParseUpdate(0, "{\"branch\":\"main\",\"commit\":\"2222222bbbb\",\"before\":\"1111111aaaa\"}\n");
+        Require(ffAttempt is { Ok: true, Updated: true } && ffAttempt.Describe() == "Civilizationbot updated (1111111 -> 2222222).", "ff update parse: " + ffAttempt.Describe());
+        var sameAttempt = LocalBot.ParseUpdate(0, "{\"branch\":\"main\",\"commit\":\"1111111aaaa\",\"before\":\"1111111aaaa\"}\n");
+        Require(sameAttempt is { Ok: true, Updated: false } && sameAttempt.Describe() == "Civilizationbot is up to date (1111111).", "same commit parse: " + sameAttempt.Describe());
+        var refusedAttempt = LocalBot.ParseUpdate(1, "Portable control failed: Default branch guard refused: local source edits retained\n");
+        Require(refusedAttempt is { Ok: false, Updated: false } && refusedAttempt.Describe() == "Civilizationbot auto-update skipped: Default branch guard refused: local source edits retained.",
+            "refused update parse: " + refusedAttempt.Describe());
+        var thrownAttempt = LocalBot.TryAutoUpdate(bot, _ => throw new IOException("git offline"));
+        Require(thrownAttempt is { Ok: false, Updated: false } && thrownAttempt.Describe() == "Civilizationbot auto-update skipped: git offline.",
+            "thrown auto-update did not become a safe skip");
+
         return assertions;
     }
 }

@@ -26,6 +26,8 @@ public static class Program {
         output.WriteLine("  --web-client                   Open the launcher directly to the built-in web client.");
         output.WriteLine("  --from-discord                 Started by Discord for a Join (the Social SDK companion registers this).");
         output.WriteLine("  --bot status|check-update|start|stop|restart|update|repair [--root <absolute folder>]");
+        output.WriteLine("  --bot auto-start [on|off] [--root <absolute folder>]");
+        output.WriteLine("  --bot auto-update [on|stopped-only|off] [--root <absolute folder>]  (on with restarts by default)");
         output.WriteLine("  --wmi check  (experimental: is Windows' WMI service answering? read-only, lists the repair steps)");
         output.WriteLine("  --bot log-level [debug|info|notice|warning|error] [--root <absolute folder>]  (show or set; info by default, used from the next start)");
         output.WriteLine("      Manage host.json's Civilizationbot without the window; start leaves it running.");
@@ -146,14 +148,21 @@ public static class Program {
                     BotCommand.Load(dataRoot);
                     return BotCommand.AutoStart(dataRoot, enabled, Console.Out);
                 }
+                if (args.Length > 1 && args[1] == BotCommand.AutoUpdateAction) {
+                    var (settings, updateRoot) = BotCommand.ParseAutoUpdate(args);
+                    var dataRoot = updateRoot ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Civ13");
+                    BotCommand.Load(dataRoot);
+                    return BotCommand.AutoUpdate(dataRoot, settings, Console.Out);
+                }
                 if (args.Length > 1 && args[1] == BotCommand.LogLevelAction) {
                     var (level, levelRoot) = BotCommand.ParseLogLevel(args);
                     var levelBot = BotCommand.Load(levelRoot ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Civ13"));
                     return BotCommand.LogLevel(levelBot, level, Console.Out);
                 }
                 var (action, botRoot) = BotCommand.Parse(args);
-                var bot = BotCommand.Load(botRoot ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Civ13"));
-                return await BotCommand.Run(action, bot, Console.Out, BotCommand.System);
+                var resolvedRoot = botRoot ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Civ13");
+                var bot = BotCommand.Load(resolvedRoot);
+                return await BotCommand.Run(action, bot, Console.Out, BotCommand.System, autoUpdate: BotAutoUpdate.Load(resolvedRoot).Enabled);
             }
 #if CIV13_GUI
             // Draws the hosting tabs to PNG files from a host.json (tests/render); no update, BYOND or server is touched.

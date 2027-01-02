@@ -38,6 +38,24 @@ static class BotCommandTests {
         autoOutput = new StringWriter();
         Require(BotCommand.AutoStart(autoRoot, true, autoOutput) == 0 && BotAutoStart.Enabled(autoRoot) && autoOutput.ToString().Contains("starts when"), "auto-start on not saved");
         Require(BotCommand.AutoStart(autoRoot, false, new StringWriter()) == 0 && !BotAutoStart.Enabled(autoRoot), "auto-start off not saved");
+        Require(BotCommand.ParseAutoUpdate(["--bot", "auto-update"]) == (null, null), "show auto-update");
+        Require(BotCommand.ParseAutoUpdate(["--bot", "auto-update", "on", "--root", dir]) == (new BotAutoUpdate.Settings(true, true), dir), "auto-update on with root");
+        Require(BotCommand.ParseAutoUpdate(["--bot", "auto-update", "stopped-only"]) == (new BotAutoUpdate.Settings(true, false), null), "auto-update stopped-only");
+        Require(BotCommand.ParseAutoUpdate(["--bot", "auto-update", "off"]) == (new BotAutoUpdate.Settings(false, false), null), "auto-update off");
+        foreach (var bad in new[] { new[] { "--bot", "auto-update", "yes" }, ["--bot", "auto-update", "on", "off"], ["--bot", "auto-update", "on", "--root"], ["--bot", "auto-start", "stopped-only"] }) {
+            try { BotCommand.ParseAutoUpdate(bad); throw new Exception("accepted " + string.Join(" ", bad)); } catch (Exception e) when (e is ArgumentException or IOException) { assertions++; }
+        }
+        var autoUpdateRoot = Path.Combine(dir, "auto-update-root");
+        var autoUpdateOut = new StringWriter();
+        Require(BotCommand.AutoUpdate(autoUpdateRoot, null, autoUpdateOut) == 0 && autoUpdateOut.ToString().Contains("restarting a running bot"), "auto-update default with restarts shown");
+        autoUpdateOut = new StringWriter();
+        Require(BotCommand.AutoUpdate(autoUpdateRoot, new BotAutoUpdate.Settings(true, false), autoUpdateOut) == 0
+            && BotAutoUpdate.Load(autoUpdateRoot) == new BotAutoUpdate.Settings(true, false)
+            && autoUpdateOut.ToString().Contains("not restarted automatically"), "auto-update stopped-only saved");
+        autoUpdateOut = new StringWriter();
+        Require(BotCommand.AutoUpdate(autoUpdateRoot, new BotAutoUpdate.Settings(false, false), autoUpdateOut) == 0
+            && !BotAutoUpdate.Load(autoUpdateRoot).Enabled
+            && autoUpdateOut.ToString().Contains("automatic updates are off"), "auto-update off saved");
         var levelBot = bot with { Profile = Path.Combine(dir, "level.json") };
         File.WriteAllText(levelBot.Profile, "{\"schema\":\"civilizationbot.portable.v1\"}");
         var levelOutput = new StringWriter();
@@ -105,6 +123,32 @@ static class BotCommandTests {
         Require(r.Exit == 0 && r.Calls.SequenceEqual(["status", "stop", "status", "status", "detach", "status"]), "restart: " + string.Join(",", r.Calls));
         r = await Script("restart", [(0, Running), (0, "{\"ok\":true}"), .. Enumerable.Repeat((0, Running), 60)]);
         Require(r.Exit == 1 && !r.Calls.Contains("detach"), "restart must not start a bot that did not stop");
+
+        // Auto-update on restart/start (enabled by default): updates between stop and start, and starts anyway if update is refused.
+        async Task<(int Exit, List<string> Calls, string Output)> ScriptAuto(string action, params (int, string)[] answers) {
+            var calls = new List<string>();
+            var queue = new Queue<(int, string)>(answers);
+            var hooks = new BotCommand.Hooks(step => {
+                calls.Add(step.ArgumentList.Contains("-Command") ? "detach" : step.ArgumentList[1]);
+                return queue.Count > 0 ? queue.Dequeue() : (0, Stopped);
+            }, _ => Task.CompletedTask);
+            var output = new StringWriter();
+            var exit = await BotCommand.Run(action, bot, output, hooks, autoUpdate: true);
+            return (exit, calls, output.ToString());
+        }
+        r = await ScriptAuto("restart", (0, Running), (0, "{\"ok\":true}"), (0, Stopped), (0, Stopped),
+            (0, "{\"branch\":\"main\",\"commit\":\"2222222bbbb\",\"before\":\"1111111aaaa\"}"), (0, "CREATED 8"), (0, Running));
+        Require(r.Exit == 0 && r.Calls.SequenceEqual(["status", "stop", "status", "status", "update", "detach", "status"])
+            && r.Output.Contains("Civilizationbot updated (1111111 -> 2222222).") && r.Output.Contains("Civilizationbot started."),
+            "restart with auto-update: " + r.Output);
+        r = await ScriptAuto("start", (0, Stopped), (0, "{\"branch\":\"main\",\"commit\":\"1111111aaaa\",\"before\":\"1111111aaaa\"}"), (0, "CREATED 9"), (0, Running));
+        Require(r.Exit == 0 && r.Calls.SequenceEqual(["status", "update", "detach", "status"]) && !r.Output.Contains("updated (") && r.Output.Contains("Civilizationbot started."),
+            "start with no-op auto-update: " + r.Output);
+        r = await ScriptAuto("restart", (0, Running), (0, "{\"ok\":true}"), (0, Stopped), (0, Stopped),
+            (1, "Portable control failed: Default branch guard refused: local source edits retained"), (0, "CREATED 10"), (0, Running));
+        Require(r.Exit == 0 && r.Calls.SequenceEqual(["status", "stop", "status", "status", "update", "detach", "status"])
+            && r.Output.Contains("auto-update skipped: Default branch guard refused") && r.Output.Contains("Civilizationbot started."),
+            "refused auto-update must not block restart: " + r.Output);
 
         r = await Script("status", (0, Running));
         Require(r.Exit == 0 && r.Output.StartsWith("Civilizationbot is running."), "status: " + r.Output);
