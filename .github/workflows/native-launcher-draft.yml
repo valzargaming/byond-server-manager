@@ -65,7 +65,7 @@ jobs:
             throw 'Expected one nonempty, unexpired exact-head Windows artifact with a digest.'
           }
           Write-Output "Windows run $($run.id), attempt $($run.run_attempt), head $($run.head_sha), artifact $($inventory.artifacts[0].id), archive $($inventory.artifacts[0].digest)"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.build_run_id }}
