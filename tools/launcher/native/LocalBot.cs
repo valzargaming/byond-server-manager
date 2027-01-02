@@ -13,10 +13,17 @@ namespace Civ13.Launcher;
 public sealed record BotStatus(bool Ok, bool Running, bool StopPending, string? StdoutLog, string? StderrLog, string? Error);
 
 // Outcome of a non-fatal automatic control.php update attempt: a skipped or refused update never blocks starting the bot.
-public sealed record BotUpdateAttempt(bool Ok, bool Updated, string? Before, string? Commit, string? Failure) {
+public sealed record BotUpdateAttempt(bool Ok, bool Updated, string? Before, string? Commit, string? Failure, int DependencyUpdates = 0) {
     public string Describe() {
         if (!Ok) return "Civilizationbot auto-update skipped: " + (Failure ?? "update refused") + ".";
-        if (Updated) return $"Civilizationbot updated ({Short(Before)} -> {Short(Commit)}).";
+        var commitMoved = !string.IsNullOrEmpty(Before) && !string.IsNullOrEmpty(Commit) && !string.Equals(Before, Commit, StringComparison.OrdinalIgnoreCase);
+        if (commitMoved && DependencyUpdates > 0)
+            return $"Civilizationbot updated ({Short(Before)} -> {Short(Commit)}, {DependencyUpdates} dependency update{(DependencyUpdates == 1 ? "" : "s")}).";
+        if (commitMoved)
+            return $"Civilizationbot updated ({Short(Before)} -> {Short(Commit)}).";
+        if (DependencyUpdates > 0)
+            return $"Civilizationbot dependencies updated ({DependencyUpdates} package{(DependencyUpdates == 1 ? "" : "s")}" +
+                (Commit is { Length: > 0 } at ? $" at {Short(at)})." : ").");
         return Commit is { Length: > 0 } sha ? $"Civilizationbot is up to date ({Short(sha)})." : "Civilizationbot is up to date.";
     }
 
@@ -24,10 +31,10 @@ public sealed record BotUpdateAttempt(bool Ok, bool Updated, string? Before, str
         string.IsNullOrEmpty(sha) ? "unknown" : sha.Length >= 7 ? sha[..7] : sha;
 }
 
-// One component's answer to check-update: the server (gaia_host.py) and the bot (control.php) share this shape.
-public sealed record UpdateCheck(bool Ok, string Component, string Current, string Available, int Behind, bool CanUpdate, string? Reason, string? Error) {
-    public bool HasUpdate => Ok && Behind > 0;
-    public bool IsIncomplete => Ok && IsIncompleteResult(Behind, CanUpdate, Reason);
+// One component's answer to check-update: the server (gaia_host.py), the bot (control.php), and the mesh node share this shape.
+public sealed record UpdateCheck(bool Ok, string Component, string Current, string Available, int Behind, bool CanUpdate, string? Reason, string? Error, int DependencyUpdates = 0) {
+    public bool HasUpdate => Ok && (Behind > 0 || DependencyUpdates > 0);
+    public bool IsIncomplete => Ok && DependencyUpdates == 0 && IsIncompleteResult(Behind, CanUpdate, Reason);
 
     // The host also returns zero when it cannot compare builds, with a reason explaining why.
     // The server says "up to date" and the bot (control.php check-update) says "already up to date".
@@ -49,6 +56,7 @@ public sealed record UpdateCheck(bool Ok, string Component, string Current, stri
     // server host.json names is the Gateway's port, which must never be stopped for an update (2026-11-29).
     public string Announce(bool group) {
         if (Component == "bot") return "Civilizationbot: " + Describe();
+        if (Component == "mesh") return "Mesh node: " + Describe();
         if (!group) return "Server: " + Describe();
         return "Regions: " + Describe(withReason: !OnlyNeedsStop) + (OnlyNeedsStop ? " Use Save, update and restart on the Updates or Host server tab." : "");
     }
@@ -57,8 +65,12 @@ public sealed record UpdateCheck(bool Ok, string Component, string Current, stri
         if (!Ok) return "Check failed: " + (Error ?? "no answer");
         if (IsIncomplete) return "Check incomplete: " + Capital(Reason!.Trim()) + ".";
         var at = Short(Current);
-        if (Behind <= 0) return $"Up to date ({at}).";
-        var line = $"Update available: {Behind} new commit{(Behind == 1 ? "" : "s")} ({at} -> {Short(Available)}).";
+        if (Behind <= 0 && DependencyUpdates <= 0) return $"Up to date ({at}).";
+        var line = Behind > 0 && DependencyUpdates > 0
+            ? $"Update available: {Behind} new commit{(Behind == 1 ? "" : "s")} ({at} -> {Short(Available)}) and {DependencyUpdates} dependency update{(DependencyUpdates == 1 ? "" : "s")}."
+            : Behind > 0
+                ? $"Update available: {Behind} new commit{(Behind == 1 ? "" : "s")} ({at} -> {Short(Available)})."
+                : $"Update available: {DependencyUpdates} dependency update{(DependencyUpdates == 1 ? "" : "s")} ({at}).";
         return !withReason || CanUpdate || string.IsNullOrEmpty(Reason) ? line : line + " " + Capital(Reason) + ".";
     }
 
@@ -78,8 +90,9 @@ public sealed record UpdateCheck(bool Ok, string Component, string Current, stri
             if (!ok.GetBoolean()) return Fail(LocalBot.Str(json, "error") ?? LocalBot.Str(json, "refused") ?? "no reason given");
             if (LocalBot.Str(json, "component") is { } named && named != component) return Fail("answer was for " + named);
             var behind = json.TryGetProperty("behind", out var count) && count.ValueKind == JsonValueKind.Number && count.TryGetInt32(out var n) && n >= 0 ? n : 0;
+            var depUpdates = json.TryGetProperty("dependency_updates", out var deps) && deps.ValueKind == JsonValueKind.Number && deps.TryGetInt32(out var dn) && dn >= 0 ? dn : 0;
             return new UpdateCheck(true, component, LocalBot.Str(json, "current") ?? "", LocalBot.Str(json, "available") ?? "", behind,
-                LocalBot.Bool(json, "can_update"), LocalBot.Str(json, "reason"), null);
+                LocalBot.Bool(json, "can_update"), LocalBot.Str(json, "reason"), null, depUpdates);
         } catch (JsonException) { return Fail($"no answer (exit {exit})"); }
     }
 }
@@ -149,7 +162,7 @@ public static class LocalBot {
         return line.Length > 0 ? line : $"exit {exit}";
     }
 
-    // Parses control.php update's JSON summary ({"commit":"...","before":"..."}).
+    // Parses control.php update's JSON summary ({"commit":"...","before":"...","dependency_updates":N}).
     public static BotUpdateAttempt ParseUpdate(int exit, string output) {
         if (exit != 0) return new BotUpdateAttempt(false, false, null, null, FailureText(exit, output));
         var line = output.Split('\n').Select(text => text.Trim()).LastOrDefault(text => text.StartsWith('{'));
@@ -160,8 +173,9 @@ public static class LocalBot {
             if (json.ValueKind != JsonValueKind.Object) return new BotUpdateAttempt(true, false, null, null, null);
             var before = Str(json, "before");
             var commit = Str(json, "commit");
-            var updated = !string.IsNullOrEmpty(before) && !string.IsNullOrEmpty(commit) && !string.Equals(before, commit, StringComparison.OrdinalIgnoreCase);
-            return new BotUpdateAttempt(true, updated, before, commit, null);
+            var depUpdates = json.TryGetProperty("dependency_updates", out var deps) && deps.ValueKind == JsonValueKind.Number && deps.TryGetInt32(out var dn) && dn >= 0 ? dn : 0;
+            var commitMoved = !string.IsNullOrEmpty(before) && !string.IsNullOrEmpty(commit) && !string.Equals(before, commit, StringComparison.OrdinalIgnoreCase);
+            return new BotUpdateAttempt(true, commitMoved || depUpdates > 0, before, commit, null, depUpdates);
         } catch (JsonException) {
             return new BotUpdateAttempt(true, false, null, null, null);
         }

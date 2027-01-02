@@ -83,7 +83,16 @@ public static class BotRepair {
         var summary = "Civilizationbot source repaired: main is now " + Short(target) + ".";
         if (stash != null) summary += $" Local edits were set aside in the git stash \"{stash}\"" + (restored ? " (composer.lock was put back)." : ".");
         if (backups.Count > 0) summary += " Local commits are kept on " + string.Join(", ", backups) + ".";
-        if (upstreamLockChanged) summary += " composer.lock changed upstream; run composer install in the bot folder if the bot reports missing classes.";
+        if (!restored && File.Exists(Path.Combine(bot.Root, "composer.json"))) {
+            var deps = ComposerDependencies.Update(bot.Php, bot.Root, run);
+            if (deps.Ok) {
+                if (deps.Count > 0) summary += $" Updated {deps.Count} Composer package{(deps.Count == 1 ? "" : "s")}.";
+            } else if (upstreamLockChanged) {
+                summary += " composer.lock changed upstream; run composer install in the bot folder if the bot reports missing classes.";
+            }
+        } else if (upstreamLockChanged) {
+            summary += " composer.lock changed upstream; run composer install in the bot folder if the bot reports missing classes.";
+        }
         return new Result(true, summary, stash, backups.Count > 0 ? string.Join(", ", backups) : null, restored, upstreamLockChanged);
     }
 

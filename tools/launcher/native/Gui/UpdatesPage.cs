@@ -16,15 +16,15 @@ internal sealed partial class LauncherWindow {
     private static readonly TimeSpan UpdateCheckEvery = TimeSpan.FromMinutes(30);
     private static readonly TimeSpan ServerCheckCooldown = TimeSpan.FromSeconds(15);
     private TabPage? updatesPage;
-    private StatusLine? serverUpdate, botUpdate, launcherUpdate;
-    private Button? serverUpdateButton, botUpdateButton, launcherUpdateButton;
-    private Button? checkAllButton, launcherCheckButton, serverCheckButton, botCheckButton;
+    private StatusLine? serverUpdate, botUpdate, meshUpdate, launcherUpdate;
+    private Button? serverUpdateButton, botUpdateButton, meshUpdateButton, launcherUpdateButton;
+    private Button? checkAllButton, launcherCheckButton, serverCheckButton, botCheckButton, meshCheckButton;
     private Label? regionsRowName;
     private string? launcherLatest; // the stable channel's version when it is newer than this launcher
-    private UpdateCheck? serverCheck, botCheck;
+    private UpdateCheck? serverCheck, botCheck, meshCheck;
     private DateTime lastUpdateCheckUtc = DateTime.MinValue;
     private DateTime lastServerCheckUtc = DateTime.MinValue;
-    private bool checkingUpdates, checkingLauncher, checkingServer, checkingBot, serverCheckPending;
+    private bool checkingUpdates, checkingLauncher, checkingServer, checkingBot, checkingMesh, serverCheckPending;
     private System.Windows.Forms.Timer? updateTimer;
 
     private TabPage BuildUpdatesPage(HostProfile profile) {
@@ -66,6 +66,7 @@ internal sealed partial class LauncherWindow {
             ShowUpdatesGroup();
         } else if (profile.Control != null) (serverUpdate, serverCheckButton, serverUpdateButton) = Row("Server", () => RequestServerUpdateCheck(force: true), () => HostAction("update", "Update"));
         if (profile.Bot != null) (botUpdate, botCheckButton, botUpdateButton) = Row("Civilizationbot", () => CheckBotUpdate(), UpdateBot);
+        if (profile.Mesh is { Enabled: true }) (meshUpdate, meshCheckButton, meshUpdateButton) = Row("Mesh node", () => CheckMeshUpdate(), () => UpdateMeshDependencies(confirm: true));
         card.Controls.Add(layout);
         rootStack.Controls.Add(card);
 
@@ -87,10 +88,11 @@ internal sealed partial class LauncherWindow {
     }
 
     private void SyncCheckButtons() {
-        if (checkAllButton != null) checkAllButton.Enabled = !checkingUpdates && !checkingLauncher && !checkingServer && !checkingBot;
+        if (checkAllButton != null) checkAllButton.Enabled = !checkingUpdates && !checkingLauncher && !checkingServer && !checkingBot && !checkingMesh;
         if (launcherCheckButton != null) launcherCheckButton.Enabled = !checkingLauncher;
         if (serverCheckButton != null) serverCheckButton.Enabled = !checkingServer;
         if (botCheckButton != null) botCheckButton.Enabled = !checkingBot;
+        if (meshCheckButton != null) meshCheckButton.Enabled = !checkingMesh;
     }
 
     // The regions row is for the group the Host server tab shows, so with several it carries that group's name.
@@ -105,7 +107,7 @@ internal sealed partial class LauncherWindow {
         SyncCheckButtons();
         try {
             lastUpdateCheckUtc = DateTime.UtcNow;
-            await Task.WhenAll(CheckServerUpdate(), CheckBotUpdate(), CheckLauncherUpdate());
+            await Task.WhenAll(CheckServerUpdate(), CheckBotUpdate(), CheckMeshUpdate(), CheckLauncherUpdate());
         } finally {
             checkingUpdates = false;
             SyncCheckButtons();
@@ -214,7 +216,7 @@ internal sealed partial class LauncherWindow {
     }
 
     private void CountUpdates() {
-        var count = (serverCheck?.HasUpdate == true ? 1 : 0) + (botCheck?.HasUpdate == true ? 1 : 0) + (launcherLatest != null ? 1 : 0);
+        var count = (serverCheck?.HasUpdate == true ? 1 : 0) + (botCheck?.HasUpdate == true ? 1 : 0) + (meshCheck?.HasUpdate == true ? 1 : 0) + (launcherLatest != null ? 1 : 0);
         if (updatesPage != null) {
             updatesPage.Text = count == 0 ? "Updates" : $"Updates ({count})";
             navRail.SetStatus(updatesPage, count > 0 ? Tone.Busy : Tone.Good);
@@ -247,6 +249,27 @@ internal sealed partial class LauncherWindow {
         if (allowAutoApply && !renderMode && !botBusy && latestCheck is { Ok: true, HasUpdate: true, CanUpdate: true }) {
             var settings = BotAutoUpdate.Load(root);
             if (settings.Enabled) await AutoApplyBotUpdate(bot, settings);
+        }
+    }
+
+    private async Task CheckMeshUpdate(bool allowAutoApply = true) {
+        if (host?.Mesh is not { Enabled: true } mesh || meshUpdate == null || checkingMesh) return;
+        checkingMesh = true;
+        SyncCheckButtons();
+        UpdateCheck? latestCheck = null;
+        try {
+            meshUpdate.Set(Tone.Idle, Glyph.Arc, "Checking", "");
+            var stateDir = LocalMesh.StateDir(root);
+            var pin = Program.RequiredMeshPhp();
+            var bot = hostMain?.Bot;
+            latestCheck = meshCheck = await Task.Run(() => LocalMesh.CheckDependencyUpdates(mesh, bot, stateDir, pin));
+            ShowCheck(meshCheck, meshUpdate, meshUpdateButton);
+        } finally {
+            checkingMesh = false;
+            SyncCheckButtons();
+        }
+        if (allowAutoApply && !renderMode && !meshBusy && latestCheck is { Ok: true, HasUpdate: true, CanUpdate: true }) {
+            await UpdateMeshDependencies(confirm: false);
         }
     }
 

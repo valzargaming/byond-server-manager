@@ -195,6 +195,65 @@ static class LocalBotTests {
         Require(thrownAttempt is { Ok: false, Updated: false } && thrownAttempt.Describe() == "Civilizationbot auto-update skipped: git offline.",
             "thrown auto-update did not become a safe skip");
 
+        // Dependency-aware UpdateCheck, BotUpdateAttempt, ComposerDependencies, and LocalMesh dependency checks.
+        var depOnlyCheck = UpdateCheck.Parse("bot", 0,
+            "{\"ok\":true,\"component\":\"bot\",\"current\":\"1111111aaaa\",\"available\":\"1111111aaaa\",\"behind\":0,\"dependency_updates\":2,\"can_update\":true,\"reason\":\"2 dependency updates available\",\"fresh\":true}");
+        Require(depOnlyCheck is { Ok: true, HasUpdate: true, CanUpdate: true, Behind: 0, DependencyUpdates: 2, IsIncomplete: false }
+            && depOnlyCheck.Describe() == "Update available: 2 dependency updates (1111111).",
+            "dependency-only bot check: " + depOnlyCheck.Describe());
+        Require(BotAutoUpdate.ShouldApplyBackgroundUpdate(BotAutoUpdate.Settings.Default, depOnlyCheck, running),
+            "dependency-only bot update must trigger background auto-update");
+        var commitAndDepCheck = UpdateCheck.Parse("bot", 0,
+            "{\"ok\":true,\"component\":\"bot\",\"current\":\"1111111aaaa\",\"available\":\"2222222bbbb\",\"behind\":1,\"dependency_updates\":1,\"can_update\":true,\"reason\":\"\"}");
+        Require(commitAndDepCheck.Describe() == "Update available: 1 new commit (1111111 -> 2222222) and 1 dependency update.",
+            "commit + dependency check: " + commitAndDepCheck.Describe());
+        var depOnlyAttempt = LocalBot.ParseUpdate(0, "{\"branch\":\"main\",\"commit\":\"1111111aaaa\",\"before\":\"1111111aaaa\",\"dependency_updates\":1}\n");
+        Require(depOnlyAttempt is { Ok: true, Updated: true, DependencyUpdates: 1 }
+            && depOnlyAttempt.Describe() == "Civilizationbot dependencies updated (1 package at 1111111).",
+            "dep-only update attempt: " + depOnlyAttempt.Describe());
+        var bothAttempt = LocalBot.ParseUpdate(0, "{\"branch\":\"main\",\"commit\":\"2222222bbbb\",\"before\":\"1111111aaaa\",\"dependency_updates\":2}\n");
+        Require(bothAttempt is { Ok: true, Updated: true, DependencyUpdates: 2 }
+            && bothAttempt.Describe() == "Civilizationbot updated (1111111 -> 2222222, 2 dependency updates).",
+            "commit + dep update attempt: " + bothAttempt.Describe());
+
+        var compDir = Path.Combine(dir, "composer-fixture");
+        var compBin = Path.Combine(compDir, "bin");
+        Directory.CreateDirectory(compBin);
+        Directory.CreateDirectory(Path.Combine(compDir, "vendor"));
+        File.WriteAllText(Path.Combine(compDir, "composer.json"), "{\"name\":\"fixture/mesh\"}");
+        File.WriteAllText(Path.Combine(compDir, "vendor", "autoload.php"), "<?php return true;");
+        File.WriteAllText(Path.Combine(compBin, "composer"), "#!/bin/sh\nexec php composer.phar \"$@\"\n");
+        Require(ComposerDependencies.FindComposerPhar(compDir, compBin, isWindows: true) == null, "POSIX sh wrapper accepted as PHP script");
+        var fakePhar = Path.Combine(compBin, "composer.phar");
+        File.WriteAllText(fakePhar, "<?php echo 1;");
+        Require(ComposerDependencies.FindComposerPhar(compDir, compBin, isWindows: true) == Path.GetFullPath(fakePhar), "composer.phar not discovered");
+        const string sampleDryRun =
+            "Lock file operations: 0 installs, 2 updates, 0 removals\n" +
+            "  - Upgrading discord-php/http (v10.9.12 => v10.9.13)\n" +
+            "  - Upgrading team-reflex/discord-php (dev-master f26644b => dev-master 40c8319)\n" +
+            "Package operations: 0 installs, 2 updates, 0 removals\n" +
+            "  - Upgrading discord-php/http (v10.9.12 => v10.9.13)\n" +
+            "  - Upgrading team-reflex/discord-php (dev-master f26644b => dev-master 40c8319)\n";
+        var ops = ComposerDependencies.ParseOperations(sampleDryRun);
+        Require(ops.Count == 2 && ops[0] == "discord-php/http (v10.9.12 => v10.9.13)", "deduped composer ops: " + string.Join(", ", ops));
+        var fakePhp = Path.Combine(compBin, "php.exe");
+        File.WriteAllText(fakePhp, "fixture");
+        var mesh = new HostMesh(true, compDir, fakePhp);
+        var meshCheck = LocalMesh.CheckDependencyUpdates(mesh, null, null, null, step => {
+            if (step.ArgumentList.Contains("-r")) return (0, "{\"version\":\"8.6.1\",\"sodium\":true}\n");
+            Require(step.FileName == fakePhp && step.ArgumentList[0] == fakePhar && step.ArgumentList.Contains("--dry-run"), "mesh composer dry-run argv");
+            return (0, sampleDryRun);
+        }, fakePhar);
+        Require(meshCheck is { Ok: true, Component: "mesh", HasUpdate: true, CanUpdate: true, DependencyUpdates: 2 }
+            && meshCheck.Announce(false) == "Mesh node: Update available: 2 dependency updates (vendor).",
+            "mesh dependency check: " + meshCheck.Announce(false));
+        var meshUpdated = LocalMesh.UpdateDependencies(mesh, null, null, null, step => {
+            if (step.ArgumentList.Contains("-r")) return (0, "{\"version\":\"8.6.1\",\"sodium\":true}\n");
+            Require(step.FileName == fakePhp && step.ArgumentList[0] == fakePhar && step.ArgumentList.Contains("--optimize-autoloader"), "mesh composer update argv");
+            return (0, sampleDryRun);
+        }, fakePhar);
+        Require(meshUpdated is { Ok: true, Count: 2 }, "mesh dependency update");
+
         return assertions;
     }
 }
