@@ -226,11 +226,15 @@ public sealed class PanelBackend : IPanelBackend, IPanelOperator {
     private readonly Dictionary<string, (string Token, PanelAction Action, DateTimeOffset Expires)> pending = [];
     private readonly HashSet<string> busy = [];
     private readonly List<Task> running = [];
+    private readonly string stateDir;
+    private readonly string? launcherRoot;
     private readonly PanelOperator operatorPage;
 
     public PanelBackend(HostProfile host, string stateDir, PanelRunners? runners = null, Func<DateTimeOffset>? clock = null, TextWriter? log = null,
-            OperatorTransport? operatorTransport = null, Func<TimeSpan, Task>? operatorPause = null, ViewDraw? draw = null) {
+            OperatorTransport? operatorTransport = null, Func<TimeSpan, Task>? operatorPause = null, ViewDraw? draw = null, string? launcherRoot = null) {
         this.host = host;
+        this.stateDir = stateDir;
+        this.launcherRoot = launcherRoot;
         this.runners = runners ?? PanelRunners.System;
         now = clock ?? (() => DateTimeOffset.UtcNow);
         this.log = log;
@@ -392,7 +396,8 @@ public sealed class PanelBackend : IPanelBackend, IPanelOperator {
         switch (action.Id) {
             case "bot-start" or "bot-stop" or "bot-restart": {
                 var output = new StringWriter();
-                var exit = BotCommand.Run(action.Id[4..], host.Bot ?? throw new InvalidOperationException("No bot is configured."), output, runners.Bot).GetAwaiter().GetResult();
+                var autoUpdate = launcherRoot != null && BotAutoUpdate.Load(launcherRoot).Enabled;
+                var exit = BotCommand.Run(action.Id[4..], host.Bot ?? throw new InvalidOperationException("No bot is configured."), output, runners.Bot, autoUpdate).GetAwaiter().GetResult();
                 return (exit == 0 ? "done" : "refused", output.ToString().Trim().Replace(Environment.NewLine, " "));
             }
             case "translator-start" or "translator-stop": {
