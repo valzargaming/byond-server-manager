@@ -41,7 +41,7 @@ jobs:
           if ($env:TAG -cnotmatch '^launcher-v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Expected a launcher-vX.Y.Z tag.' }
           $release = gh api "repos/valzargaming/byond-server-manager/releases/tags/$env:TAG" | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0 -or $release.draft -ne $false -or $release.tag_name -cne $env:TAG) { throw 'Expected a published release for the tag.' }
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           # A release builds its own tag; a dispatch builds main (its own ref).
           ref: ${{ github.event_name == 'release' && format('refs/tags/{0}', env.TAG) || github.sha }}
