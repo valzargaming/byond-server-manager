@@ -293,6 +293,12 @@ internal sealed partial class LauncherWindow {
             }
             if (downloaded)
                 Console.WriteLine($"Mesh node: installed pinned portable PHP {chosen.Version} at {chosen.Path}.");
+            if (!renderMode) {
+                meshState.Set(Tone.Busy, Glyph.Arc, "Checking dependencies", "Updating mesh-node Composer dependencies...");
+                var depUpdate = await Task.Run(() => ComposerDependencies.Update(chosen.Path, mesh.Root, LocalHosting.RunCaptured));
+                if (depUpdate.Ok && depUpdate.Count > 0)
+                    Console.WriteLine($"Mesh node dependencies updated ({depUpdate.Count} package{(depUpdate.Count == 1 ? "" : "s")}).");
+            }
             ownedMesh.Start(LocalMesh.Serve(mesh, chosen.Path, state));
             meshWasOwned = true;
             meshState.Set(Tone.Busy, Glyph.Arc, "Starting", "Starting rigmesh node with " + chosen.Path + "...");
@@ -341,6 +347,32 @@ internal sealed partial class LauncherWindow {
             meshBusy = false;
             await RefreshMesh();
         }
+    }
+
+    private async Task UpdateMeshDependencies(bool confirm) {
+        if (meshBusy || meshProfile is not { Enabled: true } mesh) return;
+        var wasRunning = (meshStatus?.Running ?? false) || ownedMesh.Running;
+        if (confirm && wasRunning && MessageBox.Show(this, "Updating mesh-node dependencies stops the local rigmesh node, runs Composer update, and starts it again. Continue?",
+                "Civ13 Launcher", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+        if (wasRunning) await StopMesh(confirm: false);
+        meshBusy = true;
+        UpdateMeshButtons();
+        var updatedOk = false;
+        try {
+            meshState?.Set(Tone.Busy, Glyph.Arc, "Updating", "Updating mesh-node Composer dependencies...");
+            var stateDir = LocalMesh.StateDir(root);
+            var result = await Task.Run(() => LocalMesh.UpdateDependencies(mesh, hostMain?.Bot, stateDir, Program.RequiredMeshPhp()));
+            updatedOk = result.Ok;
+            Console.WriteLine(result.Ok
+                ? (result.Count > 0 ? $"Mesh node dependencies updated ({result.Count} package{(result.Count == 1 ? "" : "s")})." : "Mesh node dependencies are up to date.")
+                : "Mesh node dependency update skipped: " + (result.Problem ?? "Composer failed") + ".");
+        } finally {
+            meshBusy = false;
+            UpdateMeshButtons();
+        }
+        if (wasRunning) await StartMesh();
+        else if (updatedOk) await RefreshMesh();
+        await CheckMeshUpdate(allowAutoApply: false);
     }
 
     private async Task RunMeshDoctor() {

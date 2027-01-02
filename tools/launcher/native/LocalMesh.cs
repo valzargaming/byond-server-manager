@@ -305,4 +305,28 @@ public static class LocalMesh {
         try { return (await MeshClient.For(info).Request("shutdown", ct: ct)).Ok; }
         catch (Exception e) when (e is IOException or TimeoutException or System.Net.Sockets.SocketException or InvalidDataException) { return false; }
     }
+
+    // Read-only Composer dry-run check for BSM's tools/mesh-node dependencies using the resolved PHP 8.6+ interpreter.
+    public static UpdateCheck CheckDependencyUpdates(
+            HostMesh mesh, HostBot? bot, string? stateDir, MeshPhpPin? pin,
+            Func<ProcessStartInfo, (int Exit, string Output)>? run = null,
+            string? composerPhar = null) {
+        var (chosen, tried) = ChoosePhp(mesh, bot, stateDir, pin, run);
+        if (chosen == null) return new UpdateCheck(false, "mesh", "", "", 0, false, null, DescribeNoPhp(tried));
+        var check = ComposerDependencies.Check(chosen.Path, mesh.Root, run ?? LocalHosting.RunCaptured, composerPhar);
+        if (!check.Checked)
+            return new UpdateCheck(true, "mesh", "vendor", "vendor", 0, false, check.Problem ?? "Composer unavailable", null);
+        return new UpdateCheck(true, "mesh", "vendor", "vendor", 0, check.Count > 0,
+            check.Count > 0 ? "" : "already up to date", null, check.Count);
+    }
+
+    // Updates BSM's tools/mesh-node Composer dependencies using the resolved PHP 8.6+ interpreter.
+    public static ComposerDependencies.UpdateResult UpdateDependencies(
+            HostMesh mesh, HostBot? bot, string? stateDir, MeshPhpPin? pin,
+            Func<ProcessStartInfo, (int Exit, string Output)>? run = null,
+            string? composerPhar = null) {
+        var (chosen, tried) = ChoosePhp(mesh, bot, stateDir, pin, run);
+        if (chosen == null) return new ComposerDependencies.UpdateResult(false, 0, [], DescribeNoPhp(tried));
+        return ComposerDependencies.Update(chosen.Path, mesh.Root, run ?? LocalHosting.RunCaptured, composerPhar);
+    }
 }
